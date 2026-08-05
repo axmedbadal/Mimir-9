@@ -1,0 +1,95 @@
+"""MIMIR-9: Central configuration. All paths relative to repo root."""
+
+import os
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+MODEL_DIR = os.path.join(BASE_DIR, "models")
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+DB_PATH = os.path.join(BASE_DIR, "tracking", "mimir.db")
+ORACLE_PATH = os.path.join(MODEL_DIR, "oracle.pt")
+
+EXCHANGE = "binance"
+EXCHANGE_OPTIONS = {"defaultType": "spot", "enableRateLimit": True, "timeout": 30000}
+
+SYMBOLS = ["SOL/USDT", "XRP/USDT", "ADA/USDT", "XLM/USDT"]
+SYMBOL_LABEL = {"SOL/USDT": "SOL", "XRP/USDT": "XRP", "ADA/USDT": "ADA", "XLM/USDT": "XLM"}
+SYMBOL_ALT = {s: s for s in SYMBOLS}
+
+TIMEFRAME = "5m"          # primary candle = EXECUTION chart (Phase 11)
+MACRO_TIMEFRAME = "1d"    # macro candle = ALPHA chart (Daily regime, Phase 11)
+
+# Data fetch
+OHLCV_LIMIT = 1000        # candles per fetch page
+TOTAL_CANDLES = 54000     # 5m candles (~6.3 months; ~52,560 needed for 6 months)
+MACRO_CANDLES = 450       # 1d macro candles (~15 months, enough for EMA20/ATR14 warmup)
+
+# Feature engineering
+BB_PERIOD = 20
+BB_STD = 2.0
+ATR_PERIOD = 10
+RSI_PERIOD = 14
+VOLUME_DELTA_WINDOW = 50
+LIQ_STD_WINDOW = 20
+EMA_IE = [8, 21, 50, 100, 200]      # intraday EMAs
+MACRO_EMA_FAST = 50
+MACRO_EMA_SLOW = 200
+HMM_STATES = 2
+Z_HIGHVOL = 1.4
+Z_LOWVOL = 1.4
+RSI_LONG_MAX = 38
+RSI_SHORT_MIN = 62
+TIME_STOP = 60
+
+# Phase 11 institutional execution (alpha daily / execution 5m)
+DAILY_EMA = 20            # Daily EMA(20) defines the regime
+DAILY_ATR_PERIOD = 14     # Daily ATR(14) for risk sizing
+EXEC_RSI_LONG = 35        # 5M RSI drop threshold for LONG pullback entry
+EXEC_RSI_SHORT = 65       # 5M RSI spike threshold for SHORT pullback entry
+EXEC_EMA = 20             # 5M EMA(20) = pullback touch level
+EXEC_SL_DAILY_ATR = 1.5   # SL = 1.5x DAILY ATR (give the daily trend room)
+EXEC_TRAIL_DAILY_ATR = 2.0  # trail 2x DAILY ATR behind post-entry HH/LL
+EXEC_REGIME_STRONG_ATR = 1.0  # Agent1: price must be > 1 Daily ATR from EMA20
+EXEC_ATR_EXPAND_MIN = 0.8     # Agent3: veto if Daily ATR ratio < 0.8 (shrinking)
+EXEC_CONSENSUS = 0.65
+
+# Chandelier exit (1h)
+CHANDELIER_PERIOD = 22
+CHANDELIER_MULT = 3.0
+ATR_INIT_MULT = 2.0      # initial risk stop = ATR * ATR_INIT_MULT
+
+# Oracle / ML
+LOOKBACK = 10
+ORACLE_LABEL_HORIZON = 6   # predict sign(close[t+h] > close[t]); 1-bar sign is pure noise
+D_MODEL = 64
+N_HEADS = 4
+D_FF = 128
+DROPOUT = 0.4
+N_TRANSFORMER_LAYERS = 2
+EPOCHS = 200
+EARLY_STOP_PATIENCE = 10
+TRAIN_SPLIT = 0.70
+VAL_SPLIT = 0.15
+
+# Walk forward (5m candles)
+WALK_TRAIN_CANDLES = 20000  # ~10 weeks of 5m
+WALK_TEST_CANDLES = 2000    # ~1 week of 5m
+WALK_STEP_CANDLES = 2000
+
+# Risk
+BASE_SLIPPAGE = 0.0005
+SLIPPAGE_VOL_PENALTY = 0.001
+CORRELATION_LIMIT = 0.7
+DAILY_HALT = -0.03
+MAX_DRAWDOWN_HALT = -0.12
+INITIAL_CAPITAL = 100_000.0
+
+# Council
+CONSENSUS_THRESHOLD = 0.55
+ML_MIN_P = 0.55       # hard Oracle approval gate: skip any hypothesis with P(win) < this
+
+# Trading costs (taker+maker realistic spot)
+FEE_RATE = 0.001         # 0.1% taker on binance
+
+for d in (DATA_DIR, MODEL_DIR, LOG_DIR):
+    os.makedirs(d, exist_ok=True)
