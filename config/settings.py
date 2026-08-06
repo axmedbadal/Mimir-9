@@ -91,5 +91,22 @@ ML_MIN_P = 0.55       # hard Oracle approval gate: skip any hypothesis with P(wi
 # Trading costs (taker+maker realistic spot)
 FEE_RATE = 0.001         # 0.1% taker on binance
 
+# ---------------------------------------------------------------------------
+# Phase 12: live paper deployment (Binance USDT-M TESTNET, futures, no council)
+# ---------------------------------------------------------------------------
+# Provide keys via env vars (never hardcode secrets):
+#   BINANCE_TESTNET_API_KEY, BINANCE_TESTNET_SECRET
+# If empty, the paper trader runs in local SIM mode (no real testnet orders).
+BINANCE_TESTNET_API_KEY = os.environ.get("BINANCE_TESTNET_API_KEY", "")
+BINANCE_TESTNET_SECRET = os.environ.get("BINANCE_TESTNET_SECRET", "")
+BINANCE_TESTNET_URL = "https://testnet.binancefuture.com/fapi/v1"   # USDT-M futures testnet
+
+PAPER_POSITION_USD = 10.0      # 10 USDT notional per trade (execution test, not P&L)
+PAPER_START_BALANCE = 10_000.0  # paper equity reference for session metrics
+PAPER_SCAN_SECONDS = 5         # 5M scan cadence (spec: every 5 seconds)
+DAILY_REFRESH_SECONDS = 4 * 3600   # 1D regime refresh cadence (spec: every 4 hours)
+PAPER_CIRCUIT_BREAKER_USD = -50.0  # halt paper session below this daily P&L
+PAPER_SL_DAILY_ATR = 1.5       # SL = 1.5 x DAILY ATR (same as backtest exit)
+
 for d in (DATA_DIR, MODEL_DIR, LOG_DIR):
     os.makedirs(d, exist_ok=True)
