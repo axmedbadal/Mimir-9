@@ -1,0 +1,181 @@
+:root {
+  --bg: #08090d;
+  --panel: #0d0f15;
+  --border: #1e2130;
+  --accent: #f0b90b;
+  --text: #e6e8ee;
+  --muted: #7a7f8c;
+  --green: #0ecb81;
+  --red: #f6465d;
+  --amber: #f0b90b;
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+html, body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", "Inter", system-ui, sans-serif;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* ---------------- top bar ---------------- */
+#topbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 20px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.brand { font-size: 20px; font-weight: 800; letter-spacing: 1px; }
+.brand-sub { color: var(--accent); font-weight: 600; margin-left: 6px; }
+
+#status-badge {
+  padding: 4px 14px;
+  border-radius: 20px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  border: 1px solid var(--border);
+}
+#status-badge.scanning { color: var(--accent); border-color: var(--accent); }
+#status-badge.halted { color: var(--red); border-color: var(--red); animation: pulse 1s infinite; }
+
+.clock { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* ---------------- layout ---------------- */
+html, body { height: 100%; }
+
+main.grid {
+  display: grid;
+  grid-template-columns: minmax(0, 70%) minmax(0, 30%);
+  gap: 12px;
+  padding: 12px 20px;
+  height: calc(100vh - 118px);
+  min-height: 600px;
+}
+
+.left, .right { display: flex; flex-direction: column; gap: 12px; min-height: 0; height: 100%; overflow: hidden; }
+
+.pair-buttons { display: flex; gap: 8px; flex-shrink: 0; }
+.pair-btn {
+  background: var(--panel);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  padding: 8px 20px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all .15s;
+}
+.pair-btn:hover { color: var(--text); border-color: var(--accent); }
+.pair-btn.active { color: var(--accent); border-color: var(--accent); background: rgba(240,185,11,.08); }
+
+/* Chart container: explicit height so the TradingView iframe can never collapse. */
+.chart-box {
+  flex: 1 1 auto;
+  min-height: 600px;
+  height: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel);
+  position: relative;
+}
+.chart-box iframe { display: block; width: 100% !important; height: 100% !important; min-height: 600px; }
+
+/* ---------------- right panels ---------------- */
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+}
+.panel h2 { font-size: 11px; color: var(--muted); letter-spacing: 2px; margin-bottom: 10px; }
+.panel.grow { flex: 1; min-height: 0; }
+
+.regime-list { display: flex; flex-direction: column; gap: 8px; }
+.regime-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  font-weight: 700;
+}
+.regime-row .sym { color: var(--muted); font-size: 12px; }
+.regime-row .regime { font-size: 13px; }
+.regime-row.bull .regime { color: var(--green); }
+.regime-row.bear .regime { color: var(--red); }
+.regime-row .atr { font-size: 11px; color: var(--muted); font-weight: 400; }
+
+.scan-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.scan-table th { color: var(--muted); text-align: left; padding: 4px 6px; font-weight: 600; border-bottom: 1px solid var(--border); }
+.scan-table td { padding: 6px; font-variant-numeric: tabular-nums; }
+.scan-table .rsi-amber { color: var(--amber); font-weight: 800; }
+.scan-table .rsi-ok { color: var(--text); }
+.scan-table .rsi-fire { color: var(--green); font-weight: 800; }
+.scan-table .regime-bull { color: var(--green); font-weight: 700; }
+.scan-table .regime-bear { color: var(--red); font-weight: 700; }
+.scan-table .dist-pos { color: var(--green); }
+.scan-table .dist-neg { color: var(--red); }
+
+.pos-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.pos-table th { color: var(--muted); text-align: left; padding: 4px 6px; font-weight: 600; border-bottom: 1px solid var(--border); }
+.pos-table td { padding: 6px; font-variant-numeric: tabular-nums; }
+.pos-table .side-long { color: var(--green); font-weight: 800; }
+.pos-table .side-short { color: var(--red); font-weight: 800; }
+.pos-table .pos { color: var(--green); font-weight: 800; }
+.pos-table .neg { color: var(--red); font-weight: 800; }
+.pos-empty { color: var(--muted); font-size: 12px; padding: 8px 4px; text-align: center; }
+
+.signal-log { list-style: none; overflow-y: auto; max-height: 100%; font-size: 12px; font-family: "Consolas", monospace; }
+.signal-log li { padding: 5px 4px; border-bottom: 1px dashed var(--border); color: var(--text); }
+.signal-log li.signal { color: var(--accent); font-weight: 700; }
+.signal-log li.close { color: var(--muted); }
+
+/* ---------------- footer ---------------- */
+footer {
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  padding: 10px 20px;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
+.metric { display: flex; flex-direction: column; }
+.m-label { font-size: 10px; color: var(--muted); letter-spacing: 1px; }
+.m-value { font-size: 16px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.m-value.pos { color: var(--green); }
+.m-value.neg { color: var(--red); }
+
+.breaker {
+  margin-left: auto;
+  color: #fff;
+  background: var(--red);
+  padding: 6px 16px;
+  border-radius: 6px;
+  font-weight: 800;
+  animation: pulse 1s infinite;
+}
+.hidden { display: none; }
+
+/* ---------------- flash overlay ---------------- */
+#flash-overlay {
+  position: fixed; inset: 0;
+  pointer-events: none;
+  background: radial-gradient(circle at 50% 50%, rgba(240,185,11,.28), rgba(240,185,11,0));
+  opacity: 0;
+  z-index: 999;
+}
+#flash-overlay.flash { animation: flashOut .9s ease-out; }
+
+@keyframes flashOut {
+  0% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .4; } }

@@ -25,7 +25,9 @@ MODULES = [
     "council.agents",
     "statarb.kalman_spread",
     "risk.institutional",
-    "dashboard.terminal",
+    "web.core.engine",
+    "web.core.tracker",
+    "web.main",
     "paper_trader",
 ]
 

@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MIMIR-9 | LIVE DATA</title>
+<link rel="stylesheet" href="/static/style.css">
+<script type="text/javascript" src="https://s3.tradingview.com/tv.js"></script>
+</head>
+<body>
+<div id="flash-overlay"></div>
+
+<header id="topbar">
+  <div class="brand">MIMIR-9 <span class="brand-sub">LIVE DATA</span></div>
+  <div id="status-badge" class="status scanning">SCANNING</div>
+  <div id="clock" class="clock">--:--:--</div>
+</header>
+
+<main class="grid">
+  <!-- LEFT: chart -->
+  <section class="left">
+    <div class="pair-buttons">
+      <button data-pair="SOL" class="pair-btn active">SOL</button>
+      <button data-pair="XRP" class="pair-btn">XRP</button>
+      <button data-pair="ADA" class="pair-btn">ADA</button>
+      <button data-pair="XLM" class="pair-btn">XLM</button>
+    </div>
+    <div id="tradingview_chart" class="chart-box"></div>
+  </section>
+
+  <!-- RIGHT: panels -->
+  <aside class="right">
+    <div class="panel">
+      <h2>REGIME</h2>
+      <div id="regime-panel" class="regime-list"></div>
+    </div>
+
+    <div class="panel">
+      <h2>5M SCANNER</h2>
+      <table id="scanner" class="scan-table">
+        <thead><tr><th>Pair</th><th>RSI</th><th>EMA dist</th><th>Regime</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <h2>ACTIVE POSITIONS</h2>
+      <table id="positions" class="pos-table">
+        <thead><tr><th>Pair</th><th>Side</th><th>Entry</th><th>Price</th><th>PnL</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div id="positions-empty" class="pos-empty">No open positions</div>
+    </div>
+
+    <div class="panel grow">
+      <h2>SIGNAL LOG</h2>
+      <ul id="signal-log" class="signal-log"></ul>
+    </div>
+  </aside>
+</main>
+
+<footer>
+  <div class="metric"><span class="m-label">Total Equity</span><span id="m-equity" class="m-value">$--</span></div>
+  <div class="metric"><span class="m-label">Open P&amp;L</span><span id="m-open" class="m-value">$--</span></div>
+  <div class="metric"><span class="m-label">Realized</span><span id="m-realized" class="m-value">$--</span></div>
+  <div class="metric"><span class="m-label">Trades</span><span id="m-trades" class="m-value">-</span></div>
+  <div class="metric"><span class="m-label">Win Rate</span><span id="m-win" class="m-value">-</span></div>
+  <div id="breaker" class="breaker hidden">CIRCUIT BREAKER TRIGGERED</div>
+</footer>
+
+<script src="/static/dashboard.js"></script>
+</body>
+</html>
