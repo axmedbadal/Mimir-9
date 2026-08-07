@@ -16,8 +16,7 @@ html, body {
   background: var(--bg);
   color: var(--text);
   font-family: "Segoe UI", "Inter", system-ui, sans-serif;
-  height: 100%;
-  overflow: hidden;
+  min-height: 100vh;
 }
 
 /* ---------------- top bar ---------------- */
@@ -46,18 +45,16 @@ html, body {
 .clock { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
 
 /* ---------------- layout ---------------- */
-html, body { height: 100%; }
-
 main.grid {
   display: grid;
   grid-template-columns: minmax(0, 70%) minmax(0, 30%);
+  align-items: start;
   gap: 12px;
   padding: 12px 20px;
-  height: calc(100vh - 118px);
-  min-height: 600px;
+  overflow-y: auto;
 }
 
-.left, .right { display: flex; flex-direction: column; gap: 12px; min-height: 0; height: 100%; overflow: hidden; }
+.left, .right { display: flex; flex-direction: column; gap: 12px; }
 
 .pair-buttons { display: flex; gap: 8px; flex-shrink: 0; }
 .pair-btn {
@@ -74,11 +71,9 @@ main.grid {
 .pair-btn:hover { color: var(--text); border-color: var(--accent); }
 .pair-btn.active { color: var(--accent); border-color: var(--accent); background: rgba(240,185,11,.08); }
 
-/* Chart container: explicit height so the TradingView iframe can never collapse. */
+/* Chart container: fixed minimum height; never stretches to the viewport. */
 .chart-box {
-  flex: 1 1 auto;
   min-height: 600px;
-  height: 100%;
   border: 1px solid var(--border);
   border-radius: 8px;
   overflow: hidden;
@@ -86,6 +81,7 @@ main.grid {
   position: relative;
 }
 .chart-box iframe { display: block; width: 100% !important; height: 100% !important; min-height: 600px; }
+.chart-box canvas { display: block; }
 
 /* ---------------- right panels ---------------- */
 .panel {
@@ -95,7 +91,7 @@ main.grid {
   padding: 12px;
 }
 .panel h2 { font-size: 11px; color: var(--muted); letter-spacing: 2px; margin-bottom: 10px; }
-.panel.grow { flex: 1; min-height: 0; }
+.panel.grow { min-height: 0; }
 
 .regime-list { display: flex; flex-direction: column; gap: 8px; }
 .regime-row {
@@ -133,19 +129,24 @@ main.grid {
 .pos-table .neg { color: var(--red); font-weight: 800; }
 .pos-empty { color: var(--muted); font-size: 12px; padding: 8px 4px; text-align: center; }
 
-.signal-log { list-style: none; overflow-y: auto; max-height: 100%; font-size: 12px; font-family: "Consolas", monospace; }
+.signal-log { list-style: none; overflow-y: auto; max-height: 40vh; font-size: 12px; font-family: "Consolas", monospace; }
 .signal-log li { padding: 5px 4px; border-bottom: 1px dashed var(--border); color: var(--text); }
 .signal-log li.signal { color: var(--accent); font-weight: 700; }
 .signal-log li.close { color: var(--muted); }
 
 /* ---------------- footer ---------------- */
 footer {
+  position: sticky;
+  bottom: 0;
+  margin-top: auto;
   display: flex;
   align-items: center;
   gap: 28px;
-  padding: 10px 20px;
+  padding: 10px 12px;
   background: var(--panel);
-  border-top: 1px solid var(--border);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  flex-wrap: wrap;
 }
 .metric { display: flex; flex-direction: column; }
 .m-label { font-size: 10px; color: var(--muted); letter-spacing: 1px; }

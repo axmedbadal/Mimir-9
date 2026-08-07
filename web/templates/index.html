@@ -5,7 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MIMIR-9 | LIVE DATA</title>
 <link rel="stylesheet" href="/static/style.css">
-<script type="text/javascript" src="https://s3.tradingview.com/tv.js"></script>
 </head>
 <body>
 <div id="flash-overlay"></div>
@@ -25,7 +24,7 @@
       <button data-pair="ADA" class="pair-btn">ADA</button>
       <button data-pair="XLM" class="pair-btn">XLM</button>
     </div>
-    <div id="tradingview_chart" class="chart-box"></div>
+    <div id="real_chart" class="chart-box"></div>
   </section>
 
   <!-- RIGHT: panels -->
@@ -56,18 +55,19 @@
       <h2>SIGNAL LOG</h2>
       <ul id="signal-log" class="signal-log"></ul>
     </div>
+
+    <footer>
+      <div class="metric"><span class="m-label">Total Equity</span><span id="m-equity" class="m-value">$--</span></div>
+      <div class="metric"><span class="m-label">Open P&amp;L</span><span id="m-open" class="m-value">$--</span></div>
+      <div class="metric"><span class="m-label">Realized</span><span id="m-realized" class="m-value">$--</span></div>
+      <div class="metric"><span class="m-label">Trades</span><span id="m-trades" class="m-value">-</span></div>
+      <div class="metric"><span class="m-label">Win Rate</span><span id="m-win" class="m-value">-</span></div>
+      <div id="breaker" class="breaker hidden">CIRCUIT BREAKER TRIGGERED</div>
+    </footer>
   </aside>
 </main>
 
-<footer>
-  <div class="metric"><span class="m-label">Total Equity</span><span id="m-equity" class="m-value">$--</span></div>
-  <div class="metric"><span class="m-label">Open P&amp;L</span><span id="m-open" class="m-value">$--</span></div>
-  <div class="metric"><span class="m-label">Realized</span><span id="m-realized" class="m-value">$--</span></div>
-  <div class="metric"><span class="m-label">Trades</span><span id="m-trades" class="m-value">-</span></div>
-  <div class="metric"><span class="m-label">Win Rate</span><span id="m-win" class="m-value">-</span></div>
-  <div id="breaker" class="breaker hidden">CIRCUIT BREAKER TRIGGERED</div>
-</footer>
-
+<script src="/static/lightweight-charts.standalone.production.js"></script>
 <script src="/static/dashboard.js"></script>
 </body>
 </html>

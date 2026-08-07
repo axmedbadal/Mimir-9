@@ -1,8 +1,12 @@
-"""MIMIR-9 Phase 13: Web Dashboard (FastAPI + WebSocket, public Binance data).
+"""MIMIR-9 Phase 13.3: Web Dashboard (FastAPI + WebSocket, public Binance data).
 
 Serves the Bloomberg-style web dashboard and pushes live market state to all
 connected browsers over /ws every 5 seconds. No API keys required - all data
 comes from Binance PUBLIC klines endpoints.
+
+Self-hosted charting: /api/klines/{symbol} feeds OHLCV candles + EMA(20) to the
+browser, which draws them with the local lightweight-charts library. Zero
+external chart services.
 
 Run:  uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 """
@@ -17,7 +21,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from web.core.engine import MarketEngine, TV_SYMBOLS
+from web.core.engine import MarketEngine, ema, fetch_klines, rsi
 from web.core.tracker import PaperTracker
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -101,7 +105,6 @@ async def _run_tick():
         },
         "signals": TRADE_SIGNALS,
         "ts": time.time(),
-        "tv_symbols": TV_SYMBOLS,
         "halted": tracker.halted,
     }
     await manager.broadcast(LATEST)
@@ -137,6 +140,63 @@ async def index():
 @app.get("/api/state")
 async def api_state():
     return LATEST
+
+
+@app.get("/api/klines/{symbol}")
+async def api_klines(symbol: str):
+    """Return 5M candles + full indicator stack for the self-hosted chart.
+
+    Symbol may be "SOL" or "SOLUSDT". Every indicator is an array of
+    {"time": sec, "value": v} aligned to the candles:
+      candles, ema, volume, bb_upper, bb_lower, rsi, zscore
+    zscore = (close - BB mid) / BB std (20, 2) - the BB-normalised distance.
+    """
+    bsym = symbol.upper()
+    if not bsym.endswith("USDT"):
+        bsym = f"{bsym}USDT"
+    df = fetch_klines(bsym, "5m", 300)
+
+    def to_series(series):
+        rows = []
+        for t, v in zip(df["ts"], series):
+            if v is None or v != v:      # skip NaN / None (warmup bars)
+                continue
+            rows.append({"time": int(t) // 1000, "value": float(v)})
+        return rows
+
+    candles = [
+        {
+            "time": int(row["ts"]) // 1000,
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"]),
+        }
+        for _, row in df.iterrows()
+    ]
+
+    # EMA(20)
+    ema20 = ema(df["close"], 20)
+    # Bollinger Bands (20, 2): mid = SMA20, std = population std
+    mid = df["close"].rolling(20).mean()
+    sd = df["close"].rolling(20).std(ddof=0)
+    bb_upper = mid + 2.0 * sd
+    bb_lower = mid - 2.0 * sd
+    # RSI(14)
+    rsi14 = rsi(df["close"], 14)
+    # Z-score of price relative to BB mid
+    zscore = (df["close"] - mid) / sd.replace(0.0, float("nan"))
+
+    return {
+        "symbol": bsym,
+        "candles": candles,
+        "ema": to_series(ema20),
+        "volume": to_series(df["volume"]),
+        "bb_upper": to_series(bb_upper),
+        "bb_lower": to_series(bb_lower),
+        "rsi": to_series(rsi14),
+        "zscore": to_series(zscore),
+    }
 
 
 @app.websocket("/ws")

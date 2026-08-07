@@ -1,10 +1,16 @@
-"""MIMIR-9 Phase 13: Local paper trade tracking & P&L (no exchange orders).
+"""MIMIR-9 Phase 13.4: Local paper trade tracking & P&L with SQLite persistence.
 
 Positions are opened/closed purely from the engine state pushed by main.py.
 P&L is computed locally from entry price, current price and quantity
 (10 USDT notional per trade), minus a 0.1% taker fee per side.
+
+Open positions survive server restarts: they are persisted to the shared
+tracking/mimir.db SQLite database (dedicated `paper_positions` table, so the
+existing backtest `trades` schema is untouched) and reloaded on startup.
 """
 
+import os
+import sqlite3
 import time
 from datetime import date
 
@@ -13,11 +19,38 @@ POSITION_USD = 10.0         # 10 USDT notional per trade
 SL_DAILY_ATR = 1.5          # stop loss = 1.5 x Daily ATR
 CIRCUIT_BREAKER = -50.0     # halt paper session below this daily P&L
 
+try:
+    from config import settings
+    DB_PATH = settings.DB_PATH
+except Exception:
+    DB_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "tracking", "mimir.db")
+DB_PATH = os.path.abspath(DB_PATH)
+
+PAPER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_positions (
+    symbol         TEXT PRIMARY KEY,
+    side           INTEGER,
+    entry          REAL,
+    qty            REAL,
+    size           REAL,
+    sl             REAL,
+    daily_atr      REAL,
+    opened         REAL,
+    status         TEXT DEFAULT 'open',
+    unrealized_pnl REAL,
+    exit_price     REAL,
+    exit_reason    TEXT,
+    pnl_usd        REAL,
+    closed_at      REAL
+);
+"""
+
 
 class PaperTracker:
     """Tracks one position per symbol; SL + regime-flip exits; session metrics."""
 
-    def __init__(self, start_balance=10_000.0, position_usd=POSITION_USD):
+    def __init__(self, start_balance=10_000.0, position_usd=POSITION_USD,
+                 db_path=None):
         self.start_balance = start_balance
         self.position_usd = position_usd
         self.positions = {}       # symbol -> dict
@@ -26,6 +59,52 @@ class PaperTracker:
         self.day = date.today().isoformat()
         self.day_start_realized = 0.0
         self.halted = False
+
+        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        self.db_path = os.path.abspath(db_path) if db_path else DB_PATH
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.execute(PAPER_SCHEMA)
+        self.conn.commit()
+        self._load_open_positions()
+
+    # ------------------------------------------------------------- persistence
+    def _load_open_positions(self):
+        """Restore any status='open' trades so they survive a server restart."""
+        cur = self.conn.execute(
+            "SELECT symbol, side, entry, qty, size, sl, daily_atr, opened "
+            "FROM paper_positions WHERE status='open'")
+        for sym, side, entry, qty, size, sl, daily_atr, opened in cur.fetchall():
+            self.positions[sym] = {
+                "symbol": sym, "side": int(side), "entry": float(entry),
+                "qty": float(qty), "size": float(size), "sl": float(sl),
+                "daily_atr": float(daily_atr), "opened": float(opened),
+            }
+
+    def _upsert_open(self, pos):
+        self.conn.execute(
+            """INSERT INTO paper_positions
+               (symbol, side, entry, qty, size, sl, daily_atr, opened, status, unrealized_pnl)
+               VALUES (?,?,?,?,?,?,?,?,'open',0)
+               ON CONFLICT(symbol) DO UPDATE SET
+                 side=excluded.side, entry=excluded.entry, qty=excluded.qty,
+                 size=excluded.size, sl=excluded.sl, daily_atr=excluded.daily_atr,
+                 opened=excluded.opened, status='open'""",
+            (pos["symbol"], pos["side"], pos["entry"], pos["qty"],
+             pos["size"], pos["sl"], pos["daily_atr"], pos["opened"]))
+        self.conn.commit()
+
+    def _update_unrealized(self, sym, pnl):
+        self.conn.execute(
+            "UPDATE paper_positions SET unrealized_pnl=? WHERE symbol=? AND status='open'",
+            (pnl, sym))
+        self.conn.commit()
+
+    def _mark_closed(self, pos, exit_price, reason, pnl):
+        self.conn.execute(
+            """UPDATE paper_positions SET status='closed', unrealized_pnl=0,
+               exit_price=?, exit_reason=?, pnl_usd=?, closed_at=? WHERE symbol=?""",
+            (exit_price, reason, pnl, time.time(), pos["symbol"]))
+        self.conn.commit()
 
     # ------------------------------------------------------------- lifecycle
     def _roll_day(self):
@@ -41,12 +120,14 @@ class PaperTracker:
             return None
         qty = self.position_usd / entry
         sl = entry - SL_DAILY_ATR * daily_atr if side == 1 else entry + SL_DAILY_ATR * daily_atr
-        self.positions[sym] = {
+        pos = {
             "symbol": sym, "side": side, "entry": entry, "qty": qty,
             "size": self.position_usd, "sl": sl,
             "daily_atr": daily_atr, "opened": time.time(),
         }
-        return self.positions[sym]
+        self.positions[sym] = pos
+        self._upsert_open(pos)
+        return pos
 
     def _unrealized(self, sym, price):
         pos = self.positions.get(sym)
@@ -66,12 +147,14 @@ class PaperTracker:
             px = state.get(sym, {}).get("close")
             if px is None:
                 continue
+            upnl = round(self._unrealized(sym, px), 2)
+            self._update_unrealized(sym, upnl)   # persist live P&L (5s loop)
             rows.append({
                 "pair": sym,
                 "side": "LONG" if pos["side"] == 1 else "SHORT",
                 "entry": pos["entry"],
                 "current_price": px,
-                "unrealized_pnl": round(self._unrealized(sym, px), 2),
+                "unrealized_pnl": upnl,
                 "sl": pos["sl"],
                 "size": pos["size"],
             })
@@ -115,6 +198,7 @@ class PaperTracker:
         pnl = gross - fee
         self.realized += pnl
         self._last_pnl = pnl
+        self._mark_closed(pos, fill_px, reason, pnl)
         self.closed.append({
             "symbol": sym, "side": pos["side"],
             "entry": pos["entry"], "exit": fill_px,

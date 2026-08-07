@@ -19,7 +19,6 @@ import requests
 BINANCE_BASE = "https://api.binance.com/api/v3/klines"
 SYMBOLS = ["SOL", "XRP", "ADA", "XLM"]
 BINANCE_SYMBOLS = {s: f"{s}USDT" for s in SYMBOLS}
-TV_SYMBOLS = {s: f"BINANCE:{s}USDT" for s in SYMBOLS}
 
 DAILY_EMA_PERIOD = 20
 DAILY_ATR_PERIOD = 14
@@ -155,5 +154,5 @@ class MarketEngine:
         }
 
     def latest_candles(self, sym, interval="5m", limit=250):
-        """Fetch klines for the TradingView widget fallback / history endpoint."""
+        """Fetch klines for the self-hosted chart history endpoint."""
         return fetch_klines(BINANCE_SYMBOLS[sym], interval, limit)

@@ -1,54 +1,114 @@
-/* MIMIR-9 Phase 13.1: frontend logic - TradingView widget + WebSocket live updates. */
+/* MIMIR-9 Phase 13.8: Bloomberg-style multi-pane chart (lightweight-charts v5) + WebSocket. */
 
-const TV_SYMBOLS = { SOL: "BINANCE:SOLUSDT", XRP: "BINANCE:XRPUSDT", ADA: "BINANCE:ADAUSDT", XLM: "BINANCE:XLMUSDT" };
+const BINANCE_SYMBOLS = { SOL: "SOLUSDT", XRP: "XRPUSDT", ADA: "ADAUSDT", XLM: "XLMUSDT" };
 const PAIRS = ["SOL", "XRP", "ADA", "XLM"];
 
 let currentPair = "SOL";
-let tvWidget = null;
 let lastSignalCount = 0;
+let chart = null;
+let candleSeries = null;
+let emaSeries = null;
+let volumeSeries = null;
+let bbUpperSeries = null;
+let bbLowerSeries = null;
+let rsiSeries = null;
+let zscoreSeries = null;
 
-// ---------------- TradingView widget ----------------
-function chartHeight() {
-  const box = document.getElementById("tradingview_chart");
-  return Math.max((box && box.clientHeight) || 0, 600);
-}
-
-function createWidget(pair) {
-  const container = document.getElementById("tradingview_chart");
-  if (!container) {
-    console.error("tradingview_chart container missing");
+// ---------------- self-hosted chart ----------------
+function createChart() {
+  const el = document.getElementById("real_chart");
+  if (!el) {
+    console.error("real_chart container missing");
     return;
   }
-  container.innerHTML = "";
-  const config = {
-    "width": "100%",
-    "height": chartHeight(),       // explicit pixel height so the iframe cannot collapse
-    "symbol": TV_SYMBOLS[pair],
-    "interval": "5",
-    "timezone": "Etc/UTC",
-    "theme": "dark",
-    "style": "1",
-    "locale": "en",
-    "backgroundColor": "#08090d",
-    "gridColor": "#1e2130",
-    "hide_top_toolbar": false,
-    "allow_symbol_change": false,
-    "studies": [
-      "MAExp@tv-basicstudies",   // EMA (default 20)
-      "BB@tv-basicstudies",      // Bollinger Bands (20, 2)
-      "RSI@tv-basicstudies"      // RSI (14) in separate pane
-    ],
-    "studies_overrides": {
-      "moving average.ma.style": "0",
-      "moving average.ma.linewidth": 1
+  if (typeof LightweightCharts === "undefined") {
+    el.innerHTML = '<div style="color:#f6465d;padding:40px;text-align:center">' +
+      "lightweight-charts library failed to load.</div>";
+    return;
+  }
+  chart = LightweightCharts.createChart(el, {
+    layout: {
+      background: { color: "#08090d" },
+      textColor: "#8a8fa8",
+      panes: { separatorColor: "#1e2130", separatorHoverColor: "#2a2e3d" }
     },
-    "container_id": "tradingview_chart"
-  };
-  if (typeof TradingView !== "undefined") {
-    tvWidget = new TradingView.widget(config);
-  } else {
-    container.innerHTML = '<div style="color:#7a7f8c;padding:40px;text-align:center">' +
-      'TradingView widget failed to load (check internet / script src).</div>';
+    grid: { vertLines: { color: "#1e2130" }, horzLines: { color: "#1e2130" } },
+    timeScale: { borderColor: "#1e2130", timeVisible: true },
+    rightPriceScale: { borderColor: "#1e2130" },
+    width: el.clientWidth,
+    height: el.clientHeight
+  });
+
+  // ---- MAIN PANE (index 0): candles + overlays ----
+  candleSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
+    upColor: "#00e676", downColor: "#ff5252",
+    borderVisible: false, wickUpColor: "#00e676", wickDownColor: "#ff5252"
+  });
+  emaSeries = chart.addSeries(LightweightCharts.LineSeries, { color: "#f0b90b", lineWidth: 2 });
+  bbUpperSeries = chart.addSeries(LightweightCharts.LineSeries, {
+    color: "rgba(245, 158, 11, 0.3)", lineWidth: 1, lineStyle: 2
+  });
+  bbLowerSeries = chart.addSeries(LightweightCharts.LineSeries, {
+    color: "rgba(245, 158, 11, 0.3)", lineWidth: 1, lineStyle: 2
+  });
+
+  // Volume histogram on a separate right-side price scale, in the lower band of the main pane
+  volumeSeries = chart.addSeries(LightweightCharts.HistogramSeries, {
+    priceScaleId: "volume",
+    priceFormat: { type: "volume" }
+  });
+  volumeSeries.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+
+  // ---- BOTTOM PANE 1 (RSI) ----
+  const rsiPane = chart.addPane(false);
+  rsiPane.setStretchFactor(0.16);
+  rsiSeries = chart.addSeries(LightweightCharts.LineSeries, {
+    color: "#38bdf8", lineWidth: 2
+  }, rsiPane.paneIndex());
+  rsiSeries.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0.1 } });
+  rsiSeries.createPriceLine({ price: 35, color: "rgba(255, 82, 82, 0.5)", lineWidth: 1, lineStyle: 2 });
+  rsiSeries.createPriceLine({ price: 65, color: "rgba(255, 82, 82, 0.5)", lineWidth: 1, lineStyle: 2 });
+
+  // ---- BOTTOM PANE 2 (Z-Score) ----
+  const zscorePane = chart.addPane(false);
+  zscorePane.setStretchFactor(0.16);
+  zscoreSeries = chart.addSeries(LightweightCharts.LineSeries, {
+    color: "#a78bfa", lineWidth: 2
+  }, zscorePane.paneIndex());
+  zscoreSeries.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0.1 } });
+  zscoreSeries.createPriceLine({ price: 2.0, color: "rgba(255, 82, 82, 0.5)", lineWidth: 1, lineStyle: 2 });
+  zscoreSeries.createPriceLine({ price: -2.0, color: "rgba(0, 230, 118, 0.5)", lineWidth: 1, lineStyle: 2 });
+
+  loadPair(currentPair);
+}
+
+async function loadPair(pair) {
+  try {
+    const res = await fetch(`/api/klines/${BINANCE_SYMBOLS[pair]}`);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+
+    candleSeries.setData(data.candles);
+    emaSeries.setData(data.ema);
+    bbUpperSeries.setData(data.bb_upper);
+    bbLowerSeries.setData(data.bb_lower);
+
+    // volume bars colored by candle direction, semi-transparent
+    const vol = (data.candles || []).map((c, i) => {
+      const v = data.volume && data.volume[i] ? data.volume[i].value : 0;
+      return {
+        time: c.time,
+        value: v,
+        color: c.close >= c.open ? "rgba(0, 230, 118, 0.35)" : "rgba(255, 82, 82, 0.35)"
+      };
+    });
+    volumeSeries.setData(vol);
+
+    rsiSeries.setData(data.rsi);
+    zscoreSeries.setData(data.zscore);
+    chart.timeScale().fitContent();
+  } catch (e) {
+    console.error("klines load failed:", e);
   }
 }
 
@@ -97,19 +157,6 @@ function renderScanner(state) {
   });
 }
 
-function renderLog(signals) {
-  const ul = document.getElementById("signal-log");
-  ul.innerHTML = "";
-  (signals || []).slice(-30).forEach(msg => {
-    const li = document.createElement("li");
-    li.textContent = msg;
-    if (/LONG|SHORT @/.test(msg)) li.className = "signal";
-    else if (/CLOSED/.test(msg)) li.className = "close";
-    ul.appendChild(li);
-  });
-  ul.scrollTop = ul.scrollHeight;
-}
-
 function renderPositions(activePositions) {
   const tb = document.querySelector("#positions tbody");
   const empty = document.getElementById("positions-empty");
@@ -132,6 +179,19 @@ function renderPositions(activePositions) {
       `<td class="${pnlClass}">${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}</td>`;
     tb.appendChild(tr);
   });
+}
+
+function renderLog(signals) {
+  const ul = document.getElementById("signal-log");
+  ul.innerHTML = "";
+  (signals || []).slice(-30).forEach(msg => {
+    const li = document.createElement("li");
+    li.textContent = msg;
+    if (/LONG|SHORT @/.test(msg)) li.className = "signal";
+    else if (/CLOSED/.test(msg)) li.className = "close";
+    ul.appendChild(li);
+  });
+  ul.scrollTop = ul.scrollHeight;
 }
 
 function renderMetrics(metrics, session) {
@@ -192,13 +252,6 @@ function onPayload(payload) {
   const n = (payload.signals || []).length;
   if (n > lastSignalCount) {
     flashScreen();
-    const last = payload.signals[payload.signals.length - 1] || "";
-    if (/LONG @|SHORT @/.test(last)) {
-      const hit = PAIRS.find(p => last.startsWith("[" + "".slice(0) + "" + p));
-      // parse the pair from the log line
-      const m = last.match(/(SOL|XRP|ADA|XLM)/);
-      if (m) { /* signal may be for another pair; user is alerted regardless */ }
-    }
   }
   lastSignalCount = n;
 
@@ -222,9 +275,18 @@ document.querySelectorAll(".pair-btn").forEach(btn => {
     document.querySelectorAll(".pair-btn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     currentPair = btn.dataset.pair;
-    createWidget(currentPair);
+    if (chart) loadPair(currentPair);
   });
 });
+
+// ---------------- resize ----------------
+function setupResize() {
+  const el = document.getElementById("real_chart");
+  if (!el || typeof ResizeObserver === "undefined") return;
+  new ResizeObserver(() => {
+    if (chart) chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+  }).observe(el);
+}
 
 // ---------------- boot ----------------
 function init() {
@@ -232,15 +294,8 @@ function init() {
     document.getElementById("clock").textContent = new Date().toLocaleTimeString("en-GB");
   }, 1000);
 
-  // wait until the chart div is in the DOM AND laid out so the iframe gets a real height
-  if (typeof TradingView === "undefined") {
-    console.error("TradingView is not defined - tv.js failed to load");
-    const box = document.getElementById("tradingview_chart");
-    if (box) box.innerHTML = '<div style="color:#f6465d;padding:40px;text-align:center">' +
-      'TradingView library failed to load. Check internet connection / script src.</div>';
-    return;
-  }
-  createWidget(currentPair);
+  createChart();
+  setupResize();
   connectWS();
 }
 
@@ -249,9 +304,3 @@ if (document.readyState === "loading") {
 } else {
   init();
 }
-
-window.addEventListener("resize", () => {
-  if (tvWidget) {
-    try { tvWidget.resize(); } catch (e) { /* ignore */ }
-  }
-});
