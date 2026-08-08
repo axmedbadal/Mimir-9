@@ -128,10 +128,16 @@ main.grid {
 .pos-table .pos { color: var(--green); font-weight: 800; }
 .pos-table .neg { color: var(--red); font-weight: 800; }
 .pos-empty { color: var(--muted); font-size: 12px; padding: 8px 4px; text-align: center; }
+.badge-partial {
+  display: inline-block; margin-left: 6px; padding: 1px 6px;
+  font-size: 10px; font-weight: 700; border-radius: 3px;
+  color: #0b0e14; background: var(--amber); vertical-align: middle;
+}
 
 .signal-log { list-style: none; overflow-y: auto; max-height: 40vh; font-size: 12px; font-family: "Consolas", monospace; }
 .signal-log li { padding: 5px 4px; border-bottom: 1px dashed var(--border); color: var(--text); }
 .signal-log li.signal { color: var(--accent); font-weight: 700; }
+.signal-log li.partial { color: var(--amber); font-weight: 600; }
 .signal-log li.close { color: var(--muted); }
 
 /* ---------------- footer ---------------- */

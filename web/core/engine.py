@@ -1,11 +1,16 @@
-"""MIMIR-9 Phase 13: Live market engine (public Binance data, no keys).
+"""MIMIR-9 Phase 14.1: Locked Daily Regime (public Binance data, no keys).
 
 Ports the EXACT Phase 11 logic from strategies/daily_trend_5m_exec.py onto
 PUBLIC Binance REST klines:
-  * Daily regime : Close > EMA(20) = BULL, else BEAR  (1D klines)
+  * Daily regime : Last CLOSED daily close > EMA(20) = BULL, else BEAR
+                   (1D klines, EXCLUDING the unclosed forming candle)
   * 5M trigger   : RSI(14) < 35 AND Close <= EMA(20) in BULL regime  (5M klines)
                    RSI(14) > 65 AND Close >= EMA(20) in BEAR regime
   * Risk         : SL = Entry -/+ (1.5 x Daily ATR); exit on regime flip
+
+The Daily regime is LOCKED: it is recomputed at most once per hour from CLOSED
+1D candles only, so a live 5-second price wiggle can never flip BULL/BEAR back
+and forth (the "ghost candle" whipsaw bug).
 
 No API keys required - all data comes from https://api.binance.com/api/v3/klines
 """
@@ -27,6 +32,8 @@ EXEC_EMA = 20
 EXEC_RSI_LONG = 35
 EXEC_RSI_SHORT = 65
 SL_DAILY_ATR = 1.5
+
+DAILY_REFRESH_SECONDS = 3600   # locked daily regime recompute cadence (1 hour)
 
 BULL = "BULL"
 BEAR = "BEAR"
@@ -75,11 +82,19 @@ def fetch_klines(symbol, interval, limit):
 
 
 class MarketEngine:
-    """Holds per-symbol state: regime, daily EMA/ATR, 5M RSI/EMA, last price."""
+    """Holds per-symbol state: regime, daily EMA/ATR, 5M RSI/EMA, last price.
+
+    The daily regime is LOCKED in memory (``current_regimes``) and only
+    recomputed from CLOSED 1D candles at most once per hour, so intra-hour
+    price wiggles can never make BULL/BEAR flip back and forth.
+    """
 
     def __init__(self, symbols=None):
         self.symbols = symbols or SYMBOLS
         self.state = {s: self._blank(s) for s in self.symbols}
+        self.current_regimes = {s: None for s in self.symbols}
+        self._daily_cache = {s: None for s in self.symbols}   # closed-candle data
+        self._last_daily_fetch = {s: 0.0 for s in self.symbols}
 
     @staticmethod
     def _blank(sym):
@@ -100,25 +115,50 @@ class MarketEngine:
         }
 
     def refresh(self):
-        """Fetch 1D + 5M klines for every symbol and recompute the full state."""
+        """Fetch 5M klines every tick; recompute the locked daily regime
+        from CLOSED 1D candles at most once per hour."""
+        now = time.time()
         for sym in self.symbols:
             try:
-                self._refresh_symbol(sym)
+                if now - self._last_daily_fetch[sym] >= DAILY_REFRESH_SECONDS:
+                    self._refresh_daily(sym)
+                    self._last_daily_fetch[sym] = now
+                self._refresh_5m(sym)
             except Exception as e:
                 self.state[sym]["updated"] = time.time()
                 print(f"[engine] refresh failed {sym}: {type(e).__name__} {str(e)[:120]}")
 
-    def _refresh_symbol(self, sym):
+    def _refresh_daily(self, sym):
+        """Compute the regime from the last 20 CLOSED 1D candles only.
+
+        The most recent (still forming) 1D candle is EXCLUDED so the daily
+        trend never jiggles with live 5-second ticks.
+        """
         bsym = BINANCE_SYMBOLS[sym]
         daily = fetch_klines(bsym, "1d", 50)
-        m5 = fetch_klines(bsym, "5m", 200)
-
-        close_d = daily["close"]
+        closed = daily.iloc[:-1]                # drop the unclosed forming candle
+        if len(closed) < DAILY_EMA_PERIOD:
+            return
+        close_d = closed["close"]
         ema20_d = ema(close_d, DAILY_EMA_PERIOD).iloc[-1]
-        atr14_d = atr(daily, DAILY_ATR_PERIOD).iloc[-1]
-        last_d = close_d.iloc[-1]
+        atr14_d = atr(closed, DAILY_ATR_PERIOD).iloc[-1]
+        last_d = close_d.iloc[-1]               # last CLOSED daily close
         regime = BULL if last_d > ema20_d else BEAR
         dist_atr = (last_d - ema20_d) / atr14_d if atr14_d and np.isfinite(atr14_d) else 0.0
+        self._daily_cache[sym] = {
+            "daily_close": float(last_d),
+            "daily_ema20": float(ema20_d),
+            "daily_atr14": float(atr14_d),
+            "daily_dist_atr": float(dist_atr),
+        }
+        self.current_regimes[sym] = regime
+
+    def _refresh_5m(self, sym):
+        """Recompute 5M indicators and the trade signal using the LOCKED regime."""
+        bsym = BINANCE_SYMBOLS[sym]
+        m5 = fetch_klines(bsym, "5m", 200)
+        daily = self._daily_cache[sym] or {}
+        regime = self.current_regimes.get(sym)
 
         close_5 = m5["close"]
         rsi14 = rsi(close_5, RSI_PERIOD).iloc[-1]
@@ -127,7 +167,7 @@ class MarketEngine:
         low = m5["low"].iloc[-1]
         high = m5["high"].iloc[-1]
 
-        # triggers - exact Phase 11 logic
+        # triggers - exact Phase 11 logic, but the regime is LOCKED
         signal = 0
         reason = ""
         if regime == BULL and rsi14 < EXEC_RSI_LONG and low <= ema20_5:
@@ -140,10 +180,10 @@ class MarketEngine:
         self.state[sym] = {
             "symbol": sym,
             "regime": regime,
-            "daily_close": float(last_d),
-            "daily_ema20": float(ema20_d),
-            "daily_atr14": float(atr14_d),
-            "daily_dist_atr": float(dist_atr),
+            "daily_close": daily.get("daily_close"),
+            "daily_ema20": daily.get("daily_ema20"),
+            "daily_atr14": daily.get("daily_atr14"),
+            "daily_dist_atr": daily.get("daily_dist_atr"),
             "close": float(last_c),
             "rsi_5m": float(rsi14),
             "ema20_5m": float(ema20_5),

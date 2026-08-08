@@ -172,10 +172,16 @@ function renderPositions(activePositions) {
     const sideClass = p.side === "LONG" ? "side-long" : "side-short";
     const pnl = Number(p.unrealized_pnl);
     const pnlClass = pnl >= 0 ? "pos" : "neg";
-    tr.innerHTML = `<td>${p.pair}</td>` +
+    const isPartial = p.status === "partial";
+    const size = p.size != null ? `$${Number(p.size).toFixed(2)}` : "--";
+    const badge = isPartial
+      ? `<span class="badge-partial" title="50% banked ${Number(p.partial_pnl).toFixed(2)} USDT, SL at breakeven">50%</span>`
+      : "";
+    tr.innerHTML = `<td>${p.pair}${badge}</td>` +
       `<td class="${sideClass}">${p.side}</td>` +
       `<td>$${Number(p.entry).toFixed(4)}</td>` +
       `<td>$${Number(p.current_price).toFixed(4)}</td>` +
+      `<td>${size}</td>` +
       `<td class="${pnlClass}">${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}</td>`;
     tb.appendChild(tr);
   });
@@ -188,6 +194,7 @@ function renderLog(signals) {
     const li = document.createElement("li");
     li.textContent = msg;
     if (/LONG|SHORT @/.test(msg)) li.className = "signal";
+    else if (/50% closed/.test(msg)) li.className = "partial";
     else if (/CLOSED/.test(msg)) li.className = "close";
     ul.appendChild(li);
   });

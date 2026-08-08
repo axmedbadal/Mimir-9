@@ -83,11 +83,16 @@ async def _run_tick():
                 TRADE_SIGNALS.append(log)
                 TRADE_SIGNALS = TRADE_SIGNALS[-50:]
 
-    closures = tracker.manage(state)
+    closures, partials = tracker.manage(state)
     for sym, side, reason, pnl, exit_px in closures:
         stamp = time.strftime("%H:%M:%S")
         tag = "LONG" if side == 1 else "SHORT"
         TRADE_SIGNALS.append(f"[{stamp}] {sym} {tag} CLOSED @ ${exit_px:.4f} | P&L: {pnl:+.2f} USDT ({reason})")
+        TRADE_SIGNALS = TRADE_SIGNALS[-50:]
+    for sym, side, pnl, exit_px in partials:
+        stamp = time.strftime("%H:%M:%S")
+        tag = "LONG" if side == 1 else "SHORT"
+        TRADE_SIGNALS.append(f"[{stamp}] {sym} {tag}: 50% closed at ${exit_px:.4f} ({pnl:+.2f} USDT). SL moved to Breakeven.")
         TRADE_SIGNALS = TRADE_SIGNALS[-50:]
 
     metrics = tracker.metrics(state)

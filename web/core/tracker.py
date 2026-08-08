@@ -1,8 +1,10 @@
-"""MIMIR-9 Phase 13.4: Local paper trade tracking & P&L with SQLite persistence.
+"""MIMIR-9 Phase 14: Scale-Out & Trailing Stop paper trading.
 
-Positions are opened/closed purely from the engine state pushed by main.py.
-P&L is computed locally from entry price, current price and quantity
-(10 USDT notional per trade), minus a 0.1% taker fee per side.
+Positions open at 10 USDT notional (100% size). On the first target
+(entry +/- 1.5 x Daily ATR) 50% of the position is banked as a partial
+close and the stop is moved to breakeven, so the remaining 50% ("runner")
+can never lose money. The runner stays open until its SL or the daily
+regime flips, then the final leg P&L is realised.
 
 Open positions survive server restarts: they are persisted to the shared
 tracking/mimir.db SQLite database (dedicated `paper_positions` table, so the
@@ -18,6 +20,7 @@ FEE_RATE = 0.001            # 0.1% taker fee per side (mirrors config.settings)
 POSITION_USD = 10.0         # 10 USDT notional per trade
 SL_DAILY_ATR = 1.5          # stop loss = 1.5 x Daily ATR
 CIRCUIT_BREAKER = -50.0     # halt paper session below this daily P&L
+REGIME_FLIP_COOLDOWN = 3600.0   # 1h hard cooldown after a regime-flip exit
 
 try:
     from config import settings
@@ -38,12 +41,23 @@ CREATE TABLE IF NOT EXISTS paper_positions (
     opened         REAL,
     status         TEXT DEFAULT 'open',
     unrealized_pnl REAL,
+    remaining_qty  REAL,
+    remaining_size REAL,
+    target         REAL,
+    partial_pnl    REAL,
     exit_price     REAL,
     exit_reason    TEXT,
     pnl_usd        REAL,
     closed_at      REAL
 );
 """
+
+SCHEMA_MIGRATIONS = [
+    ("remaining_qty",  "ALTER TABLE paper_positions ADD COLUMN remaining_qty REAL"),
+    ("remaining_size", "ALTER TABLE paper_positions ADD COLUMN remaining_size REAL"),
+    ("target",         "ALTER TABLE paper_positions ADD COLUMN target REAL"),
+    ("partial_pnl",    "ALTER TABLE paper_positions ADD COLUMN partial_pnl REAL"),
+]
 
 
 class PaperTracker:
@@ -64,33 +78,71 @@ class PaperTracker:
         self.db_path = os.path.abspath(db_path) if db_path else DB_PATH
         self.conn = sqlite3.connect(self.db_path)
         self.conn.execute(PAPER_SCHEMA)
+        self._migrate_schema()
         self.conn.commit()
         self._load_open_positions()
+        self._flip_cooldown = {}     # symbol -> timestamp of last REGIME FLIP exit
+        self._load_flip_cooldowns()
+
+    # ------------------------------------------------------------- schema
+    def _migrate_schema(self):
+        """Add Phase-14 columns to pre-existing paper_positions tables."""
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(paper_positions)")}
+        for col, ddl in SCHEMA_MIGRATIONS:
+            if col not in have:
+                self.conn.execute(ddl)
 
     # ------------------------------------------------------------- persistence
     def _load_open_positions(self):
-        """Restore any status='open' trades so they survive a server restart."""
+        """Restore any status='open'/'partial' trades so they survive a restart."""
         cur = self.conn.execute(
-            "SELECT symbol, side, entry, qty, size, sl, daily_atr, opened "
-            "FROM paper_positions WHERE status='open'")
-        for sym, side, entry, qty, size, sl, daily_atr, opened in cur.fetchall():
+            "SELECT symbol, side, entry, qty, size, sl, daily_atr, opened, "
+            "status, remaining_qty, remaining_size, target, partial_pnl "
+            "FROM paper_positions WHERE status IN ('open','partial')")
+        for sym, side, entry, qty, size, sl, daily_atr, opened, status, \
+                rem_qty, rem_size, target, partial_pnl in cur.fetchall():
+            if rem_qty is None:
+                rem_qty = qty
+            if rem_size is None:
+                rem_size = size
+            if target is None:   # pre-Phase-14 row: backfill first target
+                atr_band = SL_DAILY_ATR * float(daily_atr)
+                target = float(entry) + atr_band if int(side) == 1 else float(entry) - atr_band
             self.positions[sym] = {
                 "symbol": sym, "side": int(side), "entry": float(entry),
                 "qty": float(qty), "size": float(size), "sl": float(sl),
                 "daily_atr": float(daily_atr), "opened": float(opened),
+                "status": status or "open",
+                "remaining_qty": float(rem_qty), "remaining_size": float(rem_size),
+                "target": float(target),
+                "partial_pnl": float(partial_pnl) if partial_pnl else 0.0,
             }
 
     def _upsert_open(self, pos):
         self.conn.execute(
             """INSERT INTO paper_positions
-               (symbol, side, entry, qty, size, sl, daily_atr, opened, status, unrealized_pnl)
-               VALUES (?,?,?,?,?,?,?,?,'open',0)
+               (symbol, side, entry, qty, size, sl, daily_atr, opened, status,
+                unrealized_pnl, remaining_qty, remaining_size, target, partial_pnl)
+               VALUES (?,?,?,?,?,?,?,?,'open',0,?,?,?,0)
                ON CONFLICT(symbol) DO UPDATE SET
                  side=excluded.side, entry=excluded.entry, qty=excluded.qty,
                  size=excluded.size, sl=excluded.sl, daily_atr=excluded.daily_atr,
-                 opened=excluded.opened, status='open'""",
+                 opened=excluded.opened, status='open', unrealized_pnl=0,
+                 remaining_qty=excluded.remaining_qty,
+                 remaining_size=excluded.remaining_size,
+                 target=excluded.target, partial_pnl=0""",
             (pos["symbol"], pos["side"], pos["entry"], pos["qty"],
-             pos["size"], pos["sl"], pos["daily_atr"], pos["opened"]))
+             pos["size"], pos["sl"], pos["daily_atr"], pos["opened"],
+             pos["remaining_qty"], pos["remaining_size"], pos["target"]))
+        self.conn.commit()
+
+    def _mark_partial(self, pos, pnl):
+        """Persist a 50% partial close: shrink remaining leg, SL to breakeven."""
+        self.conn.execute(
+            """UPDATE paper_positions SET status='partial', unrealized_pnl=0,
+               remaining_qty=?, remaining_size=?, sl=?, partial_pnl=? WHERE symbol=?""",
+            (pos["remaining_qty"], pos["remaining_size"], pos["sl"], pnl,
+             pos["symbol"]))
         self.conn.commit()
 
     def _update_unrealized(self, sym, pnl):
@@ -106,6 +158,23 @@ class PaperTracker:
             (exit_price, reason, pnl, time.time(), pos["symbol"]))
         self.conn.commit()
 
+    # ------------------------------------------------------- flip cooldown
+    def _load_flip_cooldowns(self):
+        """Restore the 1h regime-flip cooldown from closed trades, so a server
+        restart does not let the bot immediately re-enter the flipped symbol."""
+        now = time.time()
+        cur = self.conn.execute(
+            "SELECT symbol, closed_at FROM paper_positions "
+            "WHERE status='closed' AND exit_reason='REGIME FLIP'")
+        for sym, closed_at in cur.fetchall():
+            if closed_at and now - float(closed_at) < REGIME_FLIP_COOLDOWN:
+                self._flip_cooldown[sym] = float(closed_at)
+
+    def in_flip_cooldown(self, sym):
+        """True if a REGIME FLIP closed this symbol within the last hour."""
+        t = self._flip_cooldown.get(sym)
+        return t is not None and (time.time() - t) < REGIME_FLIP_COOLDOWN
+
     # ------------------------------------------------------------- lifecycle
     def _roll_day(self):
         today = date.today().isoformat()
@@ -115,15 +184,24 @@ class PaperTracker:
 
     # ------------------------------------------------------------- positions
     def open_position(self, sym, side, entry, daily_atr):
-        """Open a paper position sized to POSITION_USD notional."""
+        """Open a paper position sized to POSITION_USD notional (100% size).
+
+        Refuses to open if the symbol is in the 1h regime-flip cooldown.
+        """
         if sym in self.positions:
             return None
+        if self.in_flip_cooldown(sym):
+            return None
         qty = self.position_usd / entry
-        sl = entry - SL_DAILY_ATR * daily_atr if side == 1 else entry + SL_DAILY_ATR * daily_atr
+        atr_band = SL_DAILY_ATR * daily_atr
+        sl = entry - atr_band if side == 1 else entry + atr_band
+        target = entry + atr_band if side == 1 else entry - atr_band
         pos = {
             "symbol": sym, "side": side, "entry": entry, "qty": qty,
-            "size": self.position_usd, "sl": sl,
+            "size": self.position_usd, "sl": sl, "target": target,
             "daily_atr": daily_atr, "opened": time.time(),
+            "status": "open", "partial_pnl": 0.0,
+            "remaining_qty": qty, "remaining_size": self.position_usd,
         }
         self.positions[sym] = pos
         self._upsert_open(pos)
@@ -133,7 +211,15 @@ class PaperTracker:
         pos = self.positions.get(sym)
         if not pos:
             return 0.0
-        return (price - pos["entry"]) * pos["qty"] * pos["side"]
+        qty = pos.get("remaining_qty", pos["qty"])
+        return (price - pos["entry"]) * qty * pos["side"]
+
+    def _target_hit(self, pos, price):
+        t = pos.get("target")
+        if t is None:
+            return False
+        return (pos["side"] == 1 and price >= t) or \
+               (pos["side"] == -1 and price <= t)
 
     def active_positions(self, state):
         """List of currently open positions for the frontend.
@@ -156,28 +242,50 @@ class PaperTracker:
                 "current_price": px,
                 "unrealized_pnl": upnl,
                 "sl": pos["sl"],
-                "size": pos["size"],
+                "target": pos.get("target"),
+                "size": round(pos.get("remaining_size", pos["size"]), 2),
+                "status": pos.get("status", "open"),
+                "partial_pnl": round(pos.get("partial_pnl", 0.0), 2),
             })
         return rows
 
     def manage(self, state):
         """Called every tick with the engine state dict (per symbol).
 
-        Closes positions on: SL hit OR daily regime flip against the position.
-        Returns a list of (symbol, side, reason, pnl_usd, exit_price) closures
-        this tick, so callers can log e.g. "ADA LONG CLOSED @ $0.1800".
+        Exit logic per phase:
+          1. FIRST TARGET: 50% partial close when price >= entry + 1.5xATR
+             (LONG) / <= entry - 1.5xATR (SHORT). Profit banked, SL -> entry.
+          2. TRAILING STOP: after the partial close the SL sits at breakeven,
+             so the runner can never turn into a loss.
+          3. REGIME FLIP: the remaining 50% closes when the daily regime flips.
+        Also, full close on SL if the first target was never hit.
+
+        Returns (closures, partials):
+          closures: (symbol, side, reason, pnl_usd, exit_price) for full closes.
+          partials: (symbol, side, pnl_usd, exit_price) for 50% banks.
         """
         self._roll_day()
         closures = []
+        partials = []
         for sym in list(self.positions.keys()):
             st = state.get(sym)
             if not st or st.get("close") is None:
                 continue
             px = st["close"]
             pos = self.positions[sym]
+            reg = st.get("regime")
+
+            # 1. FIRST TARGET -> bank 50%, stop to breakeven
+            if pos.get("status") == "open" and self._target_hit(pos, px):
+                pnl = self._partial_close(sym, px, pos)
+                partials.append((sym, pos["side"], pnl, px))
+
+            # 2/3. STOP LOSS (breakeven if partially closed) + REGIME FLIP
+            pos = self.positions.get(sym)      # refreshed after partial close
+            if pos is None:
+                continue
             hit_sl = (pos["side"] == 1 and px <= pos["sl"]) or \
                      (pos["side"] == -1 and px >= pos["sl"])
-            reg = st.get("regime")
             flip = (pos["side"] == 1 and reg == "BEAR") or \
                    (pos["side"] == -1 and reg == "BULL")
             if hit_sl:
@@ -187,14 +295,39 @@ class PaperTracker:
             elif flip:
                 reason = "REGIME FLIP"
                 pnl = self._close(sym, px, reason)
+                self._flip_cooldown[sym] = time.time()   # 1h no re-entry
                 closures.append((sym, pos["side"], reason, pnl, px))
-        return closures
+        return closures, partials
+
+    def _partial_close(self, sym, price, pos):
+        """Bank profit on 50% of the position and move SL to breakeven."""
+        half_qty = pos["qty"] / 2.0
+        half_size = pos["size"] / 2.0
+        gross = (price - pos["entry"]) * half_qty * pos["side"]
+        fee = price * half_qty * FEE_RATE
+        pnl = gross - fee
+        pos["remaining_qty"] = half_qty
+        pos["remaining_size"] = half_size
+        pos["sl"] = pos["entry"]          # trailing stop -> breakeven
+        pos["status"] = "partial"
+        pos["partial_pnl"] = pnl
+        self.realized += pnl
+        self._last_pnl = pnl
+        self._mark_partial(pos, pnl)
+        self.closed.append({               # record the banked leg too
+            "symbol": sym, "side": pos["side"], "entry": pos["entry"],
+            "exit": price, "pnl_usd": pnl, "reason": "TARGET 50%",
+            "closed": time.time(), "partial": True,
+        })
+        return pnl
 
     def _close(self, sym, price, reason, fill=None):
+        """Close the remaining leg of a position and realise its P&L."""
         pos = self.positions.pop(sym)
         fill_px = fill if fill is not None else price
-        gross = (fill_px - pos["entry"]) * pos["qty"] * pos["side"]
-        fee = fill_px * pos["qty"] * FEE_RATE
+        qty = pos.get("remaining_qty", pos["qty"])
+        gross = (fill_px - pos["entry"]) * qty * pos["side"]
+        fee = fill_px * qty * FEE_RATE
         pnl = gross - fee
         self.realized += pnl
         self._last_pnl = pnl
@@ -204,6 +337,8 @@ class PaperTracker:
             "entry": pos["entry"], "exit": fill_px,
             "pnl_usd": pnl, "reason": reason,
             "closed": time.time(),
+            "partial_pnl": pos.get("partial_pnl", 0.0),
+            "total_pnl": pnl + pos.get("partial_pnl", 0.0),
         })
         return pnl
 
@@ -218,8 +353,9 @@ class PaperTracker:
 
     def metrics(self, state):
         eq = self.equity(state)
-        trades = len(self.closed)
-        wins = sum(1 for t in self.closed if t["pnl_usd"] > 0)
+        full = [t for t in self.closed if not t.get("partial")]
+        trades = len(full)
+        wins = sum(1 for t in full if t.get("total_pnl", t["pnl_usd"]) > 0)
         losses = trades - wins
         open_pnl = eq - self.start_balance - self.realized
         daily_pnl = eq - self.start_balance
