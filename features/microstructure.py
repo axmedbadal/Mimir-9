@@ -35,10 +35,12 @@ def _shift_macro_down(macro_series, index_primary):
 def compute_feature_matrix(primary_df, macro_df,
                            funding=None, open_interest=None,
                            hmm=None, hmm_regime=None):
-    """Build the full feature matrix. Optionally attach HMM regime first so features
-    derived from P(highvol) modes are available inline.
+    """Build the full feature matrix.
 
-    hmm: a fitted RegimeModel instance; hmm_regime: DataFrame indexed by primary candle ts.
+    ``hmm`` / ``hmm_regime`` are accepted only for API compatibility with legacy
+    research/demo code and are deliberately IGNORED: the HMM-derived features
+    (f_regime_highvol, f_regime_highvol_proba, f_dyn_z_thresh) were removed from the
+    active pipeline because they were NaN-degenerate in walk-forward test windows.
     """
     df = primary_df.copy()
     close = df["close"]
@@ -141,20 +143,10 @@ def compute_feature_matrix(primary_df, macro_df,
         df["f_oi_chg"] = oo.diff()
         df["f_oi_z"] = zscore(oo, 20)
 
-    # ---- HMM regime probabilities (fit on real data, causal labels) ----
-    if hmm is not None and hmm_regime is not None:
-        df = df.join(hmm_regime[["p_highvol", "p_lowvol"]], how="left")
-        df["f_regime_highvol"] = (hmm_regime["regime"] == "HIGH_VOL").astype(float)
-        df["f_regime_highvol_proba"] = df["p_highvol"]
-
     # ---- exhaustion / label target (for ML): forward realized return (UNSHIFTED label) ----
     # NOTE: label uses close[i+1]/close[i] -1, i.e. next candle return relative to features at i.
     # Features at index i are causal; the label is what we predict. True next-bar return.
     df["f_fwd_ret"] = close.pct_change(1).shift(-1)
-
-    # ---- HMM-derived threshold (causal: uses regime proba at i only) ----
-    df["f_dyn_z_thresh"] = np.where(
-        df.get("f_regime_highvol_proba", 0.0) > 0.5, settings.Z_HIGHVOL, settings.Z_LOWVOL)
 
     feature_cols = [c for c in df.columns if c.startswith("f_")]
     df.dropna(how="all", subset=feature_cols, inplace=True)

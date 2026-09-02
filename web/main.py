@@ -75,7 +75,10 @@ async def _run_tick():
         if sym in tracker.positions:
             continue
         if st.get("signal") != 0 and st.get("close") is not None:
-            pos = tracker.open_position(sym, st["signal"], st["close"], st["daily_atr14"] or st["close"] * 0.03)
+            sl_mult = st.get("sl_atr_mult")
+            pos = tracker.open_position(sym, st["signal"], st["close"],
+                                        st["daily_atr14"] or st["close"] * 0.03,
+                                        sl_mult=sl_mult)
             if pos:
                 stamp = time.strftime("%H:%M:%S")
                 log = (f"[{stamp}] {sym} {'LONG' if st['signal'] == 1 else 'SHORT'} @ ${st['close']:.4f} "
@@ -111,6 +114,7 @@ async def _run_tick():
         "signals": TRADE_SIGNALS,
         "ts": time.time(),
         "halted": tracker.halted,
+        "halt_reason": metrics.get("halt_reason"),
     }
     await manager.broadcast(LATEST)
 
@@ -145,6 +149,58 @@ async def index():
 @app.get("/api/state")
 async def api_state():
     return LATEST
+
+
+@app.post("/api/partial/{symbol}")
+async def api_partial(symbol: str):
+    """Manually bank 50% of an open position at the current live price.
+
+    Mirrors the auto first-target logic: profit realised, remaining leg's
+    SL moved to breakeven, signal logged, DB updated.
+    """
+    global TRADE_SIGNALS
+    sym = symbol.upper()
+    pos = tracker.positions.get(sym)
+    if not pos:
+        return {"ok": False, "error": "no open position for " + sym}
+    if pos.get("status") != "open":
+        return {"ok": False, "error": f"{sym} already partial or closed"}
+    st = engine.state.get(sym)
+    if not st or st.get("close") is None:
+        return {"ok": False, "error": f"no live price for {sym}"}
+    px = st["close"]
+    pnl = tracker._partial_close(sym, px, pos)
+    tag = "LONG" if pos["side"] == 1 else "SHORT"
+    stamp = time.strftime("%H:%M:%S")
+    TRADE_SIGNALS.append(
+        f"[{stamp}] {sym} {tag}: MANUAL 50% closed at ${px:.4f} ({pnl:+.2f} USDT). SL moved to Breakeven.")
+    TRADE_SIGNALS = TRADE_SIGNALS[-50:]
+    return {"ok": True, "pair": sym, "pnl": round(pnl, 2), "exit_px": px}
+
+
+@app.post("/api/close/{symbol}")
+async def api_close(symbol: str):
+    """Manually close the ENTIRE remaining position at the current live price.
+
+    Realises the full P&L (banked partial + remaining leg), logs it, updates
+    the DB. Use this to cut a losing trade or grab profit before TP/SL.
+    """
+    global TRADE_SIGNALS
+    sym = symbol.upper()
+    pos = tracker.positions.get(sym)
+    if not pos:
+        return {"ok": False, "error": "no open position for " + sym}
+    st = engine.state.get(sym)
+    if not st or st.get("close") is None:
+        return {"ok": False, "error": f"no live price for {sym}"}
+    px = st["close"]
+    tag = "LONG" if pos["side"] == 1 else "SHORT"
+    pnl = tracker._close(sym, px, "MANUAL CLOSE")
+    stamp = time.strftime("%H:%M:%S")
+    TRADE_SIGNALS.append(
+        f"[{stamp}] {sym} {tag} CLOSED @ ${px:.4f} | P&L: {pnl:+.2f} USDT (MANUAL)")
+    TRADE_SIGNALS = TRADE_SIGNALS[-50:]
+    return {"ok": True, "pair": sym, "pnl": round(pnl, 2), "exit_px": px}
 
 
 @app.get("/api/klines/{symbol}")

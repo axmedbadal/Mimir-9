@@ -47,10 +47,10 @@ def main():
     print(", ".join(feats))
 
     console.print("\n[bold]Tail of raw df (last 3 rows, 5 key cols):[/]")
-    print(fmat[["close","f_rsi_14","f_zscore","f_regime_highvol_proba","f_macro_trend"]].tail(3).round(4))
+    print(fmat[["close","f_rsi_14","f_zscore","f_daily_regime","f_macro_trend"]].tail(3).round(4))
 
     assert len(feats) >= 25, f"Need 25+ features, got {len(feats)}"
-    assert sum(fmat["f_regime_highvol"].notna()) > 0, "HMM features missing"
+    assert "f_daily_regime" in fmat.columns, "daily EMA(20) regime feature missing"
     console.print("\n[bold green]PHASE 1 OK: regime detection + 25+ feature matrix proven on real data.[/]")
 
 

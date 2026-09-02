@@ -21,6 +21,11 @@ import numpy as np
 import pandas as pd
 import requests
 
+try:
+    from config import settings as cfg
+except Exception:
+    cfg = None
+
 BINANCE_BASE = "https://api.binance.com/api/v3/klines"
 SYMBOLS = ["SOL", "XRP", "ADA", "XLM"]
 BINANCE_SYMBOLS = {s: f"{s}USDT" for s in SYMBOLS}
@@ -32,6 +37,13 @@ EXEC_EMA = 20
 EXEC_RSI_LONG = 35
 EXEC_RSI_SHORT = 65
 SL_DAILY_ATR = 1.5
+
+# volatility-conditioned execution thresholds (Phase 14.2)
+ATR_HIGHVOL_LOOKBACK = getattr(cfg, "ATR_HIGHVOL_LOOKBACK", 20) if cfg else 20
+ATR_HIGHVOL_QUANTILE = getattr(cfg, "ATR_HIGHVOL_QUANTILE", 0.80) if cfg else 0.80
+EXEC_RSI_LONG_HIGHVOL = getattr(cfg, "EXEC_RSI_LONG_HIGHVOL", 30) if cfg else 30
+EXEC_RSI_SHORT_HIGHVOL = getattr(cfg, "EXEC_RSI_SHORT_HIGHVOL", 70) if cfg else 70
+SL_DAILY_ATR_HIGHVOL = getattr(cfg, "EXEC_SL_DAILY_ATR_HIGHVOL", 2.0) if cfg else 2.0
 
 DAILY_REFRESH_SECONDS = 3600   # locked daily regime recompute cadence (1 hour)
 
@@ -105,6 +117,10 @@ class MarketEngine:
             "daily_ema20": None,
             "daily_atr14": None,
             "daily_dist_atr": None,   # (close - ema20) / atr14
+            "high_vol": False,        # daily ATR% in top 20% of rolling 20-day range
+            "sl_atr_mult": SL_DAILY_ATR,
+            "exec_rsi_long": EXEC_RSI_LONG,
+            "exec_rsi_short": EXEC_RSI_SHORT,
             "close": None,
             "rsi_5m": None,
             "ema20_5m": None,
@@ -145,11 +161,27 @@ class MarketEngine:
         last_d = close_d.iloc[-1]               # last CLOSED daily close
         regime = BULL if last_d > ema20_d else BEAR
         dist_atr = (last_d - ema20_d) / atr14_d if atr14_d and np.isfinite(atr14_d) else 0.0
+
+        # ---- vol-conditioned mode (Phase 14.2, causal) ----
+        # daily ATR% vs the rolling 20-day 80th percentile of CLOSED candles only.
+        atr_pct = (atr(closed, DAILY_ATR_PERIOD) / close_d.replace(0, np.nan)).dropna()
+        hist = atr_pct.rolling(ATR_HIGHVOL_LOOKBACK, min_periods=ATR_HIGHVOL_LOOKBACK).quantile(
+            ATR_HIGHVOL_QUANTILE)
+        high_vol = bool(len(hist) and np.isfinite(hist.iloc[-1]) and
+                        atr_pct.iloc[-1] >= hist.iloc[-1])
+        sl_atr_mult = SL_DAILY_ATR_HIGHVOL if high_vol else SL_DAILY_ATR
+        exec_rsi_long = EXEC_RSI_LONG_HIGHVOL if high_vol else EXEC_RSI_LONG
+        exec_rsi_short = EXEC_RSI_SHORT_HIGHVOL if high_vol else EXEC_RSI_SHORT
+
         self._daily_cache[sym] = {
             "daily_close": float(last_d),
             "daily_ema20": float(ema20_d),
             "daily_atr14": float(atr14_d),
             "daily_dist_atr": float(dist_atr),
+            "high_vol": high_vol,
+            "sl_atr_mult": float(sl_atr_mult),
+            "exec_rsi_long": int(exec_rsi_long),
+            "exec_rsi_short": int(exec_rsi_short),
         }
         self.current_regimes[sym] = regime
 
@@ -167,15 +199,19 @@ class MarketEngine:
         low = m5["low"].iloc[-1]
         high = m5["high"].iloc[-1]
 
+        # vol-conditioned RSI triggers (Phase 14.2)
+        rsi_long = daily.get("exec_rsi_long", EXEC_RSI_LONG)
+        rsi_short = daily.get("exec_rsi_short", EXEC_RSI_SHORT)
+
         # triggers - exact Phase 11 logic, but the regime is LOCKED
         signal = 0
         reason = ""
-        if regime == BULL and rsi14 < EXEC_RSI_LONG and low <= ema20_5:
+        if regime == BULL and rsi14 < rsi_long and low <= ema20_5:
             signal = 1
-            reason = "BULL + RSI<35 + touched EMA20"
-        elif regime == BEAR and rsi14 > EXEC_RSI_SHORT and high >= ema20_5:
+            reason = f"BULL + RSI<{rsi_long} + touched EMA20"
+        elif regime == BEAR and rsi14 > rsi_short and high >= ema20_5:
             signal = -1
-            reason = "BEAR + RSI>65 + touched EMA20"
+            reason = f"BEAR + RSI>{rsi_short} + touched EMA20"
 
         self.state[sym] = {
             "symbol": sym,
@@ -184,6 +220,10 @@ class MarketEngine:
             "daily_ema20": daily.get("daily_ema20"),
             "daily_atr14": daily.get("daily_atr14"),
             "daily_dist_atr": daily.get("daily_dist_atr"),
+            "high_vol": daily.get("high_vol", False),
+            "sl_atr_mult": daily.get("sl_atr_mult", SL_DAILY_ATR),
+            "exec_rsi_long": daily.get("exec_rsi_long", EXEC_RSI_LONG),
+            "exec_rsi_short": daily.get("exec_rsi_short", EXEC_RSI_SHORT),
             "close": float(last_c),
             "rsi_5m": float(rsi14),
             "ema20_5m": float(ema20_5),

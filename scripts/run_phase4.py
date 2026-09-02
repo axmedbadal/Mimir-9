@@ -1,5 +1,10 @@
-"""PHASE 4: The Council + Oracle. Train the Transformer (on TRAINING data only), wire
-the 7-agent Council as a weighted-consensus filter, and compare WITH vs WITHOUT.
+"""PHASE 4: The Oracle Transformer (research). Train the win-probability model on
+TRAINING data only, evaluate its out-of-sample P(win) on signal bars, then run the
+raw NET walk-forward backtest under the Phase 14.2 hard constraints.
+
+The Council-gated backtest variant was removed: the engine deliberately ignores
+council/oracle gates (Phase 14.2 cleanup), so with/without comparisons were
+degenerate. The Oracle remains as a research artifact and is evaluated standalone.
 
 Oracle training uses the first walk-fold TRAIN window for each symbol so the ML model
 never sees test data (respects no-full-sample-fitting discipline)."""
@@ -18,10 +23,8 @@ from features.regime import RegimeModel
 from features.microstructure import compute_feature_matrix
 from features.indicators import atr
 from strategies.daily_trend_5m_exec import generate_signals
-from ml.transformer_model import OracleTransformer, FeatureScaler, make_window_dataset, split_70_15_15
-from council.agents import Council, Agent7_ML
+from ml.transformer_model import OracleTransformer, FeatureScaler, split_70_15_15
 from backtest.engine import WalkForwardBacktest
-from tracking.accuracy import compute_accuracy
 
 
 def _single_trade_r(fmat, atr_s, i, side):
@@ -147,47 +150,51 @@ class WindowPredictor:
 
 
 def main():
-    console.print("[bold cyan]=== PHASE 4 | COUNCIL + ORACLE TRANSFORMER ===[/]")
+    console.print("[bold cyan]=== PHASE 4 | ORACLE TRANSFORMER (research) ===[/]")
     t0 = time.time()
 
-    # ---- train oracle on BTC train window (train-only, no test leakage) ----
+    # ---- train oracle on the first fold train window (train-only, no test leakage) ----
     oracle_path = settings.ORACLE_PATH
-    model, scaler, feat_cols = train_oracle_for_symbol("BTC/USDT", oracle_path)
-    console.print(f"[green]Oracle trained on BTC train window -> {oracle_path}[/]")
+    model, scaler, feat_cols = train_oracle_for_symbol(settings.SYMBOLS[0], oracle_path)
+    console.print(f"[green]Oracle trained on {settings.SYMBOLS[0]} train window -> {oracle_path}[/]")
     predictor = WindowPredictor(model, scaler, feat_cols, settings.LOOKBACK)
 
-    # ---- 7-agent council + Oracle (Agent 7) ----
-    council = Council(ml_agent=Agent7_ML(predictor))
+    # ---- evaluate Oracle P(win) on the last 10k-bar out-of-sample window ----
+    console.print("[bold]Evaluating Oracle P(win) on last-10k OOS signal bars...[/]")
+    for sym in settings.SYMBOLS:
+        d = load_multi_timeframe(sym)
+        win = d["df"].iloc[-10000:]
+        fmat = compute_feature_matrix(win, d["macro"])
+        sig = generate_signals(fmat, regime_series=None)
+        bars, labels = _trade_outcome_labels(fmat, sig)
+        used = []
+        for bi, i in enumerate(bars):
+            ms = type("MS", (), {"fmat": fmat, "i": i})()
+            p = predictor(ms)
+            if np.isfinite(p):
+                used.append((labels[bi], p))
+        if not used:
+            console.print(f"[dim]{sym}: no valid signal bars[/]")
+            continue
+        ps = np.array([p for _, p in used])
+        win_all = np.array([l for l, _ in used])
+        veto = ps < settings.ML_MIN_P
+        approve_win = win_all[~veto].mean() if (~veto).any() else float("nan")
+        veto_win = win_all[veto].mean() if veto.any() else float("nan")
+        console.print(f"{sym}: n={len(ps)} approved={int((~veto).sum())} vetoed={int(veto.sum())} "
+                      f"P(win) mean={ps.mean():.3f} max={ps.max():.3f} "
+                      f"approved_win={approve_win:.3f} vetoed_win={veto_win:.3f}")
 
-    console.print("[bold]Running backtest WITH Council (weighted consensus filter)...[/]")
-    bt_c = WalkForwardBacktest(symbols=settings.SYMBOLS, data_cache=True,
-                               council=council)
-    res_c = bt_c.run(progress=lambda m: console.print(f"[dim]{m}[/]"))
-    m_c = res_c.metrics()
-    acc_c = compute_accuracy(res_c.trades)
-
-    console.print("[bold]Running backtest WITHOUT Council (raw strategy)...[/]")
-    bt_n = WalkForwardBacktest(symbols=settings.SYMBOLS, data_cache=True)
-    res_n = bt_n.run(progress=lambda m: console.print(f"[dim]{m}[/]"))
-    m_n = res_n.metrics()
-    acc_n = compute_accuracy(res_n.trades)
-
-    console.print("\n[bold cyan]===== WITH COUNCIL vs WITHOUT COUNCIL =====[/]")
-    from rich.table import Table
-    t = Table(title="Brutal comparison (all metrics = math on real, recorded outcomes)")
-    t.add_column("Metric", style="cyan")
-    t.add_column("Without Council", style="red")
-    t.add_column("With Council", style="green")
-    for k in ("trades", "final_equity", "total_return_pct", "max_drawdown_pct",
-              "profit_factor", "win_rate_pct", "SQN"):
-        t.add_row(k, str(m_n.get(k)), str(m_c.get(k)))
-    t.add_row("overall_acc_pct", str(acc_n["overall_acc_pct"]), str(acc_c["overall_acc_pct"]))
-    t.add_row("rolling_acc_50", str(acc_n["rolling"].get(50)), str(acc_c["rolling"].get(50)))
-    t.add_row("rolling_acc_100", str(acc_n["rolling"].get(100)), str(acc_c["rolling"].get(100)))
-    console.print(t)
-
-    if acc_c["by_council"]:
-        console.print(f"[magenta]Council unanimous vs split accuracy: {acc_c['by_council']}[/]")
+    # ---- raw NET walk-forward (Phase 14.2 hard constraints active, no council) ----
+    console.print("[bold]Running raw NET walk-forward (no council; constraints active)...[/]")
+    bt = WalkForwardBacktest(symbols=settings.SYMBOLS, data_cache=True, fee_rate=settings.FEE_RATE)
+    res = bt.run(progress=lambda m: console.print(f"[dim]{m}[/]"))
+    m = res.metrics()
+    console.print(f"[green]NET raw: {m['trades']} trades, {m['total_return_pct']}% return, "
+                  f"PF {m['profit_factor']}, win {m['win_rate_pct']}%, "
+                  f"maxDD {m['max_drawdown_pct']}%[/]")
+    if res.halted:
+        console.print(f"[red]HALTED: {res.halt_cause}[/]")
     console.print(f"[dim]Elapsed {time.time()-t0:.1f}s[/]")
 
 

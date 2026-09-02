@@ -16,6 +16,10 @@ import sqlite3
 import time
 from datetime import date
 
+import numpy as np
+
+from web.core.engine import fetch_klines, BINANCE_SYMBOLS
+
 FEE_RATE = 0.001            # 0.1% taker fee per side (mirrors config.settings)
 POSITION_USD = 10.0         # 10 USDT notional per trade
 SL_DAILY_ATR = 1.5          # stop loss = 1.5 x Daily ATR
@@ -25,8 +29,18 @@ REGIME_FLIP_COOLDOWN = 3600.0   # 1h hard cooldown after a regime-flip exit
 try:
     from config import settings
     DB_PATH = settings.DB_PATH
+    MAX_CONCURRENT_POSITIONS = getattr(settings, "MAX_CONCURRENT_POSITIONS", 2)
+    CORRELATION_VETO_THRESHOLD = getattr(settings, "CORRELATION_VETO_THRESHOLD", 0.7)
+    CORR_RETURN_WINDOW = getattr(settings, "CORR_RETURN_WINDOW", 20)
+    DAILY_HALT_PCT = getattr(settings, "DAILY_HALT_PCT", -0.05)
+    MAX_DD_HALT_PCT = getattr(settings, "MAX_DD_HALT_PCT", -0.15)
 except Exception:
     DB_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "tracking", "mimir.db")
+    MAX_CONCURRENT_POSITIONS = 2
+    CORRELATION_VETO_THRESHOLD = 0.7
+    CORR_RETURN_WINDOW = 20
+    DAILY_HALT_PCT = -0.05
+    MAX_DD_HALT_PCT = -0.15
 DB_PATH = os.path.abspath(DB_PATH)
 
 PAPER_SCHEMA = """
@@ -73,6 +87,9 @@ class PaperTracker:
         self.day = date.today().isoformat()
         self.day_start_realized = 0.0
         self.halted = False
+        self.halt_reason = None
+        self.peak_equity = start_balance
+        self._last_pnl = 0.0
 
         os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
         self.db_path = os.path.abspath(db_path) if db_path else DB_PATH
@@ -130,7 +147,8 @@ class PaperTracker:
                  opened=excluded.opened, status='open', unrealized_pnl=0,
                  remaining_qty=excluded.remaining_qty,
                  remaining_size=excluded.remaining_size,
-                 target=excluded.target, partial_pnl=0""",
+                 target=excluded.target, partial_pnl=0,
+                 exit_price=NULL, exit_reason=NULL, pnl_usd=NULL, closed_at=NULL""",
             (pos["symbol"], pos["side"], pos["entry"], pos["qty"],
              pos["size"], pos["sl"], pos["daily_atr"], pos["opened"],
              pos["remaining_qty"], pos["remaining_size"], pos["target"]))
@@ -183,17 +201,55 @@ class PaperTracker:
             self.day_start_realized = self.realized
 
     # ------------------------------------------------------------- positions
-    def open_position(self, sym, side, entry, daily_atr):
+    def _correlated(self, sym):
+        """True if opening ``sym`` would sit above CORRELATION_VETO_THRESHOLD
+        vs any currently open position, measured on the rolling CORR_RETURN_WINDOW
+        5m log-returns (causal, live klines). Requires >=10 overlapping returns.
+
+        Fail-closed: any fetch/correlation error refuses the entry, so an outage
+        can never silently open a correlated pair."""
+        if not self.positions:
+            return False
+        try:
+            cand = fetch_klines(BINANCE_SYMBOLS[sym], "5m", CORR_RETURN_WINDOW + 1)
+            cand_ret = np.log(cand["close"]).diff().dropna().tail(CORR_RETURN_WINDOW)
+            for other in self.positions:
+                o = fetch_klines(BINANCE_SYMBOLS[other], "5m", CORR_RETURN_WINDOW + 1)
+                o_ret = np.log(o["close"]).diff().dropna().tail(CORR_RETURN_WINDOW)
+                m = min(len(cand_ret), len(o_ret))
+                if m < 10:
+                    continue
+                c = float(cand_ret.tail(m).corr(o_ret.tail(m)))
+                if np.isfinite(c) and c > CORRELATION_VETO_THRESHOLD:
+                    return True
+            return False
+        except Exception as e:
+            print(f"[tracker] correlation veto error ({sym}): {type(e).__name__} {str(e)[:80]}")
+            return True
+
+    def open_position(self, sym, side, entry, daily_atr, sl_mult=None):
         """Open a paper position sized to POSITION_USD notional (100% size).
 
-        Refuses to open if the symbol is in the 1h regime-flip cooldown.
+        Refuses to open if:
+          * the session is halted (circuit breaker / max drawdown)
+          * the symbol is in the 1h regime-flip cooldown
+          * MAX_CONCURRENT_POSITIONS positions are already open
+          * the candidate is correlated (> threshold) with an open position
         """
+        if self.halted:
+            return None
         if sym in self.positions:
             return None
         if self.in_flip_cooldown(sym):
             return None
+        if len(self.positions) >= MAX_CONCURRENT_POSITIONS:
+            return None
+        if self._correlated(sym):
+            print(f"[tracker] correlation veto: skip {sym} entry")
+            return None
         qty = self.position_usd / entry
-        atr_band = SL_DAILY_ATR * daily_atr
+        sl_mult = sl_mult or SL_DAILY_ATR
+        atr_band = sl_mult * daily_atr
         sl = entry - atr_band if side == 1 else entry + atr_band
         target = entry + atr_band if side == 1 else entry - atr_band
         pos = {
@@ -265,6 +321,8 @@ class PaperTracker:
           partials: (symbol, side, pnl_usd, exit_price) for 50% banks.
         """
         self._roll_day()
+        if self.halted:
+            return [], []
         closures = []
         partials = []
         for sym in list(self.positions.keys()):
@@ -359,18 +417,35 @@ class PaperTracker:
         losses = trades - wins
         open_pnl = eq - self.start_balance - self.realized
         daily_pnl = eq - self.start_balance
+        self.peak_equity = max(self.peak_equity, eq)
+        daily_pct = daily_pnl / self.start_balance if self.start_balance else 0.0
+        dd_pct = (eq / self.peak_equity - 1.0) if self.peak_equity else 0.0
+
+        # circuit breakers (Phase 14.2): -$50 daily P&L, -5% daily, -15% max DD
         if daily_pnl <= CIRCUIT_BREAKER:
             self.halted = True
+            self.halt_reason = f"daily P&L circuit breaker (${daily_pnl:.2f} <= ${CIRCUIT_BREAKER:.0f})"
+        if daily_pct <= DAILY_HALT_PCT:
+            self.halted = True
+            self.halt_reason = (f"daily drawdown halt ({daily_pct * 100:.2f}% "
+                                f"<= {DAILY_HALT_PCT * 100:.0f}% of starting equity)")
+        if dd_pct <= MAX_DD_HALT_PCT:
+            self.halted = True
+            self.halt_reason = (f"max drawdown halt (dd {dd_pct * 100:.2f}% "
+                                f"<= {MAX_DD_HALT_PCT * 100:.0f}%) - manual restart required")
         return {
             "start_balance": self.start_balance,
             "equity": round(eq, 2),
             "realized": round(self.realized, 2),
             "open_pnl": round(open_pnl, 2),
             "daily_pnl": round(daily_pnl, 2),
+            "daily_pnl_pct": round(daily_pct * 100, 2),
+            "max_drawdown_pct": round(dd_pct * 100, 2),
             "trades_taken": trades,
             "wins": wins,
             "losses": losses,
             "win_rate_pct": round(wins / trades * 100.0, 1) if trades else 0.0,
             "open_positions": len(self.positions),
             "halted": self.halted,
+            "halt_reason": self.halt_reason,
         }

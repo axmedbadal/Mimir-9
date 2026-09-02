@@ -37,7 +37,7 @@ class Trade:
                  "exit_price", "pnl_pct", "pnl_usd", "r_multiple",
                  "hold_candles", "exit_reason", "council_score", "ml_prob",
                  "signal_id", "entry_features_json", "entry_regime",
-                 "council_votes_json")
+                 "council_votes_json", "entry_idx", "exit_idx")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -66,6 +66,12 @@ class WalkForwardBacktest:
                  position_fraction=0.5, data_cache=True,
                  council=None, oracle=None, ml_min_p=settings.ML_MIN_P,
                  exit_cfg=None):
+        """Raw-signal walk-forward engine.
+
+        ``council`` / ``oracle`` / ``ml_min_p`` are accepted only for API
+        compatibility with legacy research scripts and are deliberately IGNORED:
+        the active pipeline runs pure Phase 11 signals with no agent or ML gating.
+        """
         self.symbols = symbols or settings.SYMBOLS
         self.capital = capital
         self.fee_rate = fee_rate
@@ -75,13 +81,9 @@ class WalkForwardBacktest:
         self.step_candles = step_candles
         self.position_fraction = position_fraction
         self.data_cache = data_cache
-        self.council = council
-        self.ml_min_p = ml_min_p
-        self.oracle = oracle
         self.exit_cfg = exit_cfg          # e.g. {"sl_atr":1.5,"tp_atr":2.0,"time_stop":24}
-        self._btc_ret5 = None
-        self._cross_ret = {}
-        self._last_votes_json = "[]"
+        self.halted = False
+        self.halt_cause = None
 
     # ------------------------------------------------------------------ data
     def _load(self):
@@ -104,43 +106,18 @@ class WalkForwardBacktest:
             start += step
         return folds
 
-    # ------------------------------------------------------------- council glue
-    def _market_state(self, fmat, sig, i, symbol):
-        from council.agents import MarketState
-        row = {}
-        for c in fmat.columns:
-            if c.startswith("f_") and c != "f_fwd_ret":
-                v = fmat.iloc[i][c]
-                row[c] = float(v) if pd.notna(v) else float("nan")
-        ts = fmat.index[i]
-        btc_ret5 = 0.0
-        if self._btc_ret5 is not None:
-            lookup = self._btc_ret5.asof(ts)
-            btc_ret5 = float(lookup) if pd.notna(lookup) else 0.0
-        funding = row.get("f_funding", np.nan)
-        ms = MarketState(row, btc_ret_5=btc_ret5, funding=funding)
-        ms.i = i
-        ms.fmat = fmat
-        ms.symbol = symbol
-        return ms
-
-    def _record_council_accuracy(self, side, pnl_usd, regime):
-        """Update the Council's per-agent, per-regime directional accuracy registry."""
-        try:
-            votes = json.loads(self._last_votes_json)
-        except Exception:
-            votes = []
-        for d in votes:
-            v = d.get("vote")
-            if v in (1, -1) and v == side:
-                correct = 1.0 if ((pnl_usd > 0) == (v > 0)) else 0.0
-                self.council.record(d["agent"], regime, correct)
-
     # ------------------------------------------------------------ simulation
-    def _simulate_symbol(self, fmat, sig, sub_capital, symbol, equity_rec, trades):
+    def _simulate_symbol(self, fmat, sig, sub_capital, symbol, equity_rec, trades,
+                         skip_entries=None):
         """Trade one symbol's test-window frame. Correct SPOT accounting with signed
         units (+long/-short), compounding, fees + slippage on every trade, Chandelier
-        trailing stop bounded by an ATR initial risk stop."""
+        trailing stop bounded by an ATR initial risk stop.
+
+        ``skip_entries``: optional set of bar indices (relative to ``fmat``) that
+        must NOT be entered - used by the portfolio constraint pass (max concurrent
+        positions + correlation veto).
+        """
+        skip_entries = skip_entries or set()
         close = fmat["close"]
         openp = fmat["open"]
         low = fmat["low"]
@@ -165,6 +142,7 @@ class WalkForwardBacktest:
         entry_hh = 0.0
         entry_ll = 0.0
         entry_atr = 0.0
+        entry_sl_mult = 0.0
         atr_mult = settings.ATR_INIT_MULT  # initial risk: ATR * atr_mult (spec risk stage)
 
         def equity_now(px):
@@ -190,7 +168,7 @@ class WalkForwardBacktest:
                         entry_hh = max(entry_hh, high.iloc[i])
                         entry_ll = min(entry_ll, low.iloc[i])
                     atr_i = atr_series.iloc[i] if np.isfinite(atr_series.iloc[i]) else entry_atr
-                    sl_lvl = entry_price - self.exit_cfg["sl_atr"] * entry_atr
+                    sl_lvl = entry_price - entry_sl_mult * entry_atr
                     if side == 1:
                         activated = entry_hh >= entry_price + self.exit_cfg.get("be_atr", 2.0) * entry_atr
                         if activated:
@@ -202,7 +180,7 @@ class WalkForwardBacktest:
                             exit_price = min(stop, openp.iloc[i])
                             reason = "trailing_stop"
                     else:
-                        sl_lvl = entry_price + self.exit_cfg["sl_atr"] * entry_atr
+                        sl_lvl = entry_price + entry_sl_mult * entry_atr
                         activated = entry_ll <= entry_price - self.exit_cfg.get("be_atr", 2.0) * entry_atr
                         if activated:
                             trail = entry_ll + self.exit_cfg["trail_atr"] * atr_i
@@ -230,7 +208,7 @@ class WalkForwardBacktest:
                                     exit_price = px
                                     reason = "regime_exit"
                 elif self.exit_cfg is not None:                    # fixed SL/TP anchored to entry-bar ATR + time stop
-                    sl_dist = self.exit_cfg["sl_atr"] * entry_atr
+                    sl_dist = entry_sl_mult * entry_atr
                     tp_dist = self.exit_cfg["tp_atr"] * entry_atr
                     if side == 1:
                         sl_lvl = entry_price - sl_dist
@@ -296,65 +274,44 @@ class WalkForwardBacktest:
                         entry_price=entry_price, exit_price=exit_px,
                         pnl_pct=gross_pct, pnl_usd=trade_pnl_usd,
                         r_multiple=r_mult, hold_candles=i - entry_idx,
-                        exit_reason=reason, council_score=entry_council_score,
-                        ml_prob=entry_ml_prob, signal_id=entry_signal_id,
+                        exit_reason=reason, council_score=None,
+                        ml_prob=None, signal_id=entry_signal_id,
                         entry_features_json=entry_features_json,
                         entry_regime=entry_regime,
-                        council_votes_json=entry_council_votes_json))
-                    # update council agent directional-accuracy registry (ongoing learning)
-                    if self.council is not None:
-                        self._record_council_accuracy(side, trade_pnl_usd, entry_regime)
+                        council_votes_json="[]",
+                        entry_idx=entry_idx, exit_idx=i))
                     units = 0.0
                     side = 0
 
             # ---------- new entry ----------
-            if units == 0 and sig_i != 0:
+            if units == 0 and sig_i != 0 and i not in skip_entries:
                 new_side = int(sig_i)
                 if new_side != -1 or self.allow_short:
-                    # ---- Council gate (weighted consensus > threshold to execute) ----
-                    execute = True
-                    entry_council_score = None
-                    entry_ml_prob = None
-                    entry_council_votes_json = "[]"
-                    if self.council is not None:
-                        ms = self._market_state(fmat, sig, i, symbol)
-                        regime = str(sig["regime"].iloc[i])
-                        decision = self.council.decide(ms, new_side, regime)
-                        entry_council_score = decision["score"]
-                        entry_ml_prob = decision["ml_prob"]
-                        entry_council_votes_json = json.dumps(decision["votes"])
-                        execute = (decision["verdict"] != 0) and (decision["score"] >= self.council.threshold)
-                        # Phase 7: hard Oracle approval gate - the Council's ML agent is the
-                        # actual strategy, so no hypothesis executes without a high P(win).
-                        # Only enforced when the council actually produces an ML probability
-                        # (Phase 11's execution_council has no ML agent -> skip).
-                        ml_p = decision.get("ml_p")
-                        if execute and self.ml_min_p is not None:
-                            if ml_p is None:
-                                pass   # no ML oracle in this council; no hard gate
-                            elif ml_p < self.ml_min_p:
-                                execute = False
-                        if execute:
-                            new_side = int(decision["verdict"])
                     slip = slippage_model(1.0, vol_1m)
                     entry_px = px * (1 + new_side * slip)
                     atr_i = atr_series.iloc[i] if np.isfinite(atr_series.iloc[i]) else 0.0
                     if self.exit_cfg is not None:
                         # fixed SL/TP: initial stop IS the stop-loss level (risk = sl_atr * ATR)
-                        sl_dist = self.exit_cfg["sl_atr"] * max(atr_i, entry_px * 0.001)
+                        sl_mult = self.exit_cfg.get("sl_atr", settings.EXEC_SL_DAILY_ATR)
+                        sl_mult_col = self.exit_cfg.get("sl_atr_col")
+                        if sl_mult_col and sl_mult_col in fmat.columns:
+                            v = fmat[sl_mult_col].iloc[i]
+                            if np.isfinite(v) and v > 0:
+                                sl_mult = float(v)
+                        sl_dist = sl_mult * max(atr_i, entry_px * 0.001)
                         init_stop = entry_px - sl_dist if new_side == 1 else entry_px + sl_dist
                         entry_atr = max(atr_i, entry_px * 0.001)
+                        entry_sl_mult = sl_mult
                     elif new_side == 1:
                         init_stop = entry_px - atr_mult * max(atr_i, entry_px * 0.003)
+                        entry_sl_mult = atr_mult
                     else:
                         init_stop = entry_px + atr_mult * max(atr_i, entry_px * 0.003)
+                        entry_sl_mult = atr_mult
                     risk_pct = abs(entry_px - init_stop) / entry_px
-                    if execute and risk_pct >= 0.003:  # require at least 0.3% initial risk
+                    if risk_pct >= 0.003:  # require at least 0.3% initial risk
                         base = equity_now(px)
-                        if base <= 0.0:
-                            execute = False  # bankrupt: no capital to deploy
-                        if execute:
-                            base_equity_at_entry = base
+                        if base > 0.0:
                             notional = base * self.position_fraction
                             u = notional / entry_px
                             entry_fee = notional * self.fee_rate
@@ -374,7 +331,6 @@ class WalkForwardBacktest:
                             # metadata for tracking DB
                             entry_signal_id = uuid.uuid4().hex
                             entry_regime = sig.get("regime", pd.Series(0, index=index)).iloc[i]
-                            self._last_votes_json = entry_council_votes_json
                             feats = {c: (None if pd.isna(fmat.iloc[i][c]) else float(fmat.iloc[i][c]))
                                      for c in fmat.columns if c.startswith("f_") and c != "f_fwd_ret"}
                             entry_features_json = json.dumps(feats)
@@ -383,33 +339,81 @@ class WalkForwardBacktest:
             eq = equity_now(px)
             equity_rec[ts] = eq
 
+    # ------------------------------------------------- portfolio constraints
+    def _corr_at(self, logret_df, a, b, idx_ts):
+        """Rolling CORR_RETURN_WINDOW Pearson correlation of 5m log-returns between
+        two symbols, ending at (and including) timestamp ``idx_ts``. Strictly causal.
+        Returns None when there are fewer than 10 overlapping observations."""
+        try:
+            pos = logret_df.index.get_loc(idx_ts)
+        except KeyError:
+            return None
+        if pos < settings.CORR_RETURN_WINDOW - 1:
+            return None
+        w = logret_df.iloc[pos - settings.CORR_RETURN_WINDOW + 1:pos + 1][[a, b]].dropna()
+        if len(w) < 10:
+            return None
+        c = float(w[a].corr(w[b]))
+        return c if np.isfinite(c) else None
+
+    def _apply_portfolio_constraints(self, trades_by_sym, logret_df, test_index):
+        """Decide which candidate entries survive:
+          1. MAX_CONCURRENT_POSITIONS (hard cap on simultaneous positions)
+          2. CORRELATION_VETO_THRESHOLD vs every currently open symbol
+
+        Returns {symbol: set(entry_idx)} of entries to reject. Entries are walked
+        in entry-time order so decisions are deterministic and causal."""
+        rejected = {}
+        open_until = {}                       # symbol -> exit_idx
+        events = []
+        for sym, trs in trades_by_sym.items():
+            for tr in trs:
+                events.append((tr.entry_idx, sym, tr))
+        events.sort(key=lambda e: (e[0], e[1]))
+        for entry_idx, sym, tr in events:
+            for s in list(open_until.keys()):      # release closed positions first
+                if open_until[s] <= entry_idx:
+                    del open_until[s]
+            if sym in open_until:
+                continue
+            if len(open_until) >= settings.MAX_CONCURRENT_POSITIONS:
+                rejected.setdefault(sym, set()).add(entry_idx)
+                continue
+            ts = test_index[entry_idx]
+            veto = False
+            for other in list(open_until.keys()):
+                c = self._corr_at(logret_df, sym, other, ts)
+                if c is not None and c > settings.CORRELATION_VETO_THRESHOLD:
+                    veto = True
+                    break
+            if veto:
+                rejected.setdefault(sym, set()).add(entry_idx)
+                continue
+            open_until[sym] = tr.exit_idx
+        return rejected
+
     # ------------------------------------------------------------ orchestrator
     def run(self, progress=None):
         data = self._load()
         results_trades = []
         equity_frames = []
 
-        # cross-asset context: BTC 5-bar return for the SYSTEMS agent
-        btc_close = data[settings.SYMBOLS[0]]["df"]["close"]
-        self._btc_ret5 = btc_close.pct_change(5)
-
-        # cross-asset direction series (3-bar return sign) per symbol, used for the
-        # correlated-breakout feature f_cross_dir (causal: pct_change looks back only)
-        self._cross_ret = {s: data[s]["df"]["close"].pct_change(3) for s in self.symbols}
-
         # running capital carried across folds so the equity curve compounds honestly
         running_capital = self.capital
-        # find the max common length for fold alignment
+        peak_equity = self.capital
         lengths = {s: len(data[s]["df"]) for s in self.symbols}
         total_len = min(lengths.values())
         folds = self._folds(total_len)
+        self.halted = False
+        self.halt_cause = None
 
         for fnum, (ts, te_start, te_end) in enumerate(folds):
+            if self.halted:
+                break
             if progress:
                 progress(f"fold {fnum + 1}/{len(folds)}  train=[{ts},{te_start}) test=[{te_start},{te_end})")
-            fold_trades = []
-            sym_equity = []
             sub_cap = running_capital / len(self.symbols)
+            prepared = {}                       # sym -> (fmat, sig, logret)
 
             for sym in self.symbols:
                 df5 = data[sym]["df"].iloc[ts:te_end]
@@ -420,30 +424,13 @@ class WalkForwardBacktest:
                 test_df = df5.iloc[te_start - ts:]
                 # regime on test window uses the TRAIN-FITTED model + stored scaler
                 test_obs = _build_regime_obs(test_df)
-                test_labels = hmm.predict_regime(test_obs)
-                test_p = hmm.predict_regime_prob(test_obs)
                 test_reg = pd.DataFrame(index=test_obs.index)
-                test_reg["regime"] = test_labels
-                test_reg["p_highvol"] = test_p
-                test_reg["p_lowvol"] = 1.0 - test_p
+                test_reg["regime"] = hmm.predict_regime(test_obs)
+                test_reg["p_highvol"] = hmm.predict_regime_prob(test_obs)
+                test_reg["p_lowvol"] = 1.0 - test_reg["p_highvol"]
 
                 # features on train+test concatenated (causal warm-up), slice test only
-                fmat_full = compute_feature_matrix(df5, macro, hmm=hmm, hmm_regime=train_reg)
-                fmat_full = fmat_full.join(test_reg[["p_highvol", "p_lowvol"]], rsuffix="_t")
-                fmat_full["f_regime_highvol_proba"] = fmat_full["p_highvol"].fillna(
-                    fmat_full.get("f_regime_highvol_proba", 0.5))
-                fmat_full["f_regime_highvol"] = (fmat_full["f_regime_highvol_proba"] > 0.5).astype(float)
-
-                # correlated-move context: mean sign of OTHER symbols' 3-bar returns
-                # (ffill-aligned to this symbol's grid, causal) -> f_cross_dir in [-1,1]
-                others = [s for s in self.symbols if s != sym]
-                if others:
-                    _sum = sum(np.sign(self._cross_ret[s].reindex(fmat_full.index, method="ffill").fillna(0.0))
-                               for s in others)
-                    fmat_full["f_cross_dir"] = _sum / len(others)
-                else:
-                    fmat_full["f_cross_dir"] = 0.0
-
+                fmat_full = compute_feature_matrix(df5, macro)
                 reg_full = pd.concat([train_reg, test_reg]).sort_index()
                 sig_full = generate_signals(fmat_full, regime_series=reg_full["regime"])
 
@@ -457,32 +444,73 @@ class WalkForwardBacktest:
                 valid = fmat[core].notna().all(axis=1)
                 fmat = fmat[valid]
                 sig = sig.loc[fmat.index]
+                logret = pd.Series(np.log(fmat["close"]).diff(), index=fmat.index, dtype=float)
+                prepared[sym] = (fmat, sig, logret)
 
+            # aligned log-return grid for the correlation veto
+            logret_df = pd.concat({s: p[2] for s, p in prepared.items()}, axis=1).sort_index()
+            test_index = prepared[self.symbols[0]][0].index
+
+            # ---- pass 1: unconstrained candidate trades (entry/exit windows)
+            candidates = {}
+            for sym, (fmat, sig, _) in prepared.items():
+                trs = []
+                self._simulate_symbol(fmat, sig, sub_cap, sym, {}, trs)
+                candidates[sym] = trs
+
+            # ---- portfolio constraint pass (max concurrent + correlation veto)
+            rejected = self._apply_portfolio_constraints(candidates, logret_df, test_index)
+
+            # ---- pass 2: constrained simulation
+            fold_trades = []
+            sym_equity = []
+            for sym, (fmat, sig, _) in prepared.items():
                 eq = {}
-                self._simulate_symbol(fmat, sig, sub_cap, sym, eq, fold_trades)
+                trs = []
+                self._simulate_symbol(fmat, sig, sub_cap, sym, eq, trs,
+                                      skip_entries=rejected.get(sym, set()))
+                fold_trades.extend(trs)
                 sym_equity.append(pd.Series(eq).sort_index())
 
             if sym_equity:
-                # sum per-symbol equity on a union timestamp grid, forward-filling so
-                # every bar reflects the FULL portfolio (tail timestamps may not align
-                # across symbols, which previously caused phantom fold-end drawdowns)
-                combined = pd.concat(sym_equity, axis=1).ffill().sum(axis=1)
+                sym_equity = [s for s in sym_equity if len(s) > 0]
+            if sym_equity:
+                # sum per-symbol equity ONLY on bars where every symbol has a value
+                # (min_count=N), then forward-fill small gaps. Summing partial
+                # symbol sets produced phantom head-of-series drawdowns when
+                # per-symbol NaN-drops misaligned the union grid.
+                combined = pd.concat(sym_equity, axis=1).sum(axis=1, min_count=len(sym_equity))
+                combined = combined.ffill().dropna()
                 eq_series = combined.sort_index()
                 equity_frames.append(eq_series)
                 # carry the realized portfolio value into the next fold (compounding)
                 running_capital = float(eq_series.iloc[-1])
+                # -15% max drawdown circuit breaker (peak-to-trough equity)
+                peak_equity = max(peak_equity, float(eq_series.max()))
+                dd_min = float(((eq_series - peak_equity) / peak_equity).min())
+                if dd_min <= settings.MAX_DD_HALT_PCT:
+                    self.halted = True
+                    self.halt_cause = (f"max drawdown halt: dd={dd_min * 100:.2f}% "
+                                       f"<= {settings.MAX_DD_HALT_PCT * 100:.0f}% at fold {fnum + 1}")
+                    if progress:
+                        progress(self.halt_cause)
             results_trades.extend(fold_trades)
+            if self.halted:
+                break
 
         all_eq = pd.concat(equity_frames).sort_index() if equity_frames else pd.Series(dtype=float)
         all_eq = all_eq[~all_eq.index.duplicated(keep="last")]
-        return BacktestResult(results_trades, all_eq, self.capital)
+        return BacktestResult(results_trades, all_eq, self.capital,
+                              halted=self.halted, halt_cause=self.halt_cause)
 
 
 class BacktestResult:
-    def __init__(self, trades, equity, initial_capital):
+    def __init__(self, trades, equity, initial_capital, halted=False, halt_cause=None):
         self.trades = trades
         self.equity = equity
         self.initial_capital = initial_capital
+        self.halted = halted
+        self.halt_cause = halt_cause
 
     @property
     def final_equity(self):

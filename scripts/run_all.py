@@ -52,7 +52,7 @@ def main():
     exec(open(os.path.join("scripts", "run_phase2.py"), encoding="utf-8").read())
     console.print("\n[bold cyan]PHASE 3: tracking DB + accuracy...[/]")
     exec(open(os.path.join("scripts", "run_phase3.py"), encoding="utf-8").read())
-    console.print("\n[bold cyan]PHASE 4: council + oracle comparison...[/]")
+    console.print("\n[bold cyan]PHASE 4: oracle transformer research + raw NET backtest...[/]")
     exec(open(os.path.join("scripts", "run_phase4.py"), encoding="utf-8").read())
     console.print(f"\n[bold green]All phases complete in {time.time()-t0:.0f}s[/]")
 

@@ -174,15 +174,25 @@ function renderPositions(activePositions) {
     const pnlClass = pnl >= 0 ? "pos" : "neg";
     const isPartial = p.status === "partial";
     const size = p.size != null ? `$${Number(p.size).toFixed(2)}` : "--";
+    const sl = p.sl != null ? `$${Number(p.sl).toFixed(4)}` : "--";
+    const tp = p.target != null ? `$${Number(p.target).toFixed(4)}` : "--";
     const badge = isPartial
       ? `<span class="badge-partial" title="50% banked ${Number(p.partial_pnl).toFixed(2)} USDT, SL at breakeven">50%</span>`
       : "";
+    const btns = isPartial
+      ? `<span class="badge-partial" title="50% already banked">DONE</span>`
+      : `<button class="take-btn" data-pair="${p.pair}" title="Bank 50% profit now">50%</button>`;
+    const closeBtn = `<button class="close-btn" data-pair="${p.pair}" title="Close entire position at live price">CLOSE</button>`;
     tr.innerHTML = `<td>${p.pair}${badge}</td>` +
       `<td class="${sideClass}">${p.side}</td>` +
       `<td>$${Number(p.entry).toFixed(4)}</td>` +
       `<td>$${Number(p.current_price).toFixed(4)}</td>` +
+      `<td class="sl-cell">${sl}</td>` +
+      `<td class="tp-cell">${tp}</td>` +
       `<td>${size}</td>` +
-      `<td class="${pnlClass}">${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}</td>`;
+      `<td class="${pnlClass}">${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}</td>` +
+      `<td>${btns}</td>` +
+      `<td>${closeBtn}</td>`;
     tb.appendChild(tr);
   });
 }
@@ -284,6 +294,57 @@ document.querySelectorAll(".pair-btn").forEach(btn => {
     currentPair = btn.dataset.pair;
     if (chart) loadPair(currentPair);
   });
+});
+
+// ---------------- take partial profit ----------------
+async function takePartial(pair, btn) {
+  btn.disabled = true;
+  btn.textContent = "…";
+  try {
+    const res = await fetch(`/api/partial/${pair}`, { method: "POST" });
+    const data = await res.json();
+    if (data.ok) {
+      btn.textContent = "DONE";
+      btn.className = "badge-partial";
+      btn.title = "50% banked";
+    } else {
+      btn.disabled = false;
+      btn.textContent = "50%";
+      console.error("take partial failed:", data.error);
+    }
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = "50%";
+    console.error("take partial error:", e);
+  }
+}
+
+async function closePosition(pair, btn) {
+  btn.disabled = true;
+  btn.textContent = "…";
+  try {
+    const res = await fetch(`/api/close/${pair}`, { method: "POST" });
+    const data = await res.json();
+    if (!data.ok) {
+      btn.disabled = false;
+      btn.textContent = "CLOSE";
+      console.error("close failed:", data.error);
+    }
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = "CLOSE";
+    console.error("close error:", e);
+  }
+}
+
+document.addEventListener("click", ev => {
+  const takeBtn = ev.target.closest(".take-btn");
+  if (takeBtn) {
+    takePartial(takeBtn.dataset.pair, takeBtn);
+    return;
+  }
+  const closeBtn = ev.target.closest(".close-btn");
+  if (closeBtn) closePosition(closeBtn.dataset.pair, closeBtn);
 });
 
 // ---------------- resize ----------------

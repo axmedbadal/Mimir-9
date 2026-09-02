@@ -120,9 +120,10 @@ main.grid {
 .scan-table .dist-pos { color: var(--green); }
 .scan-table .dist-neg { color: var(--red); }
 
-.pos-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-.pos-table th { color: var(--muted); text-align: left; padding: 4px 6px; font-weight: 600; border-bottom: 1px solid var(--border); }
-.pos-table td { padding: 6px; font-variant-numeric: tabular-nums; }
+.pos-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.pos-wrap { overflow-x: auto; }
+.pos-table th { color: var(--muted); text-align: left; padding: 4px 5px; font-weight: 600; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.pos-table td { padding: 6px 5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pos-table .side-long { color: var(--green); font-weight: 800; }
 .pos-table .side-short { color: var(--red); font-weight: 800; }
 .pos-table .pos { color: var(--green); font-weight: 800; }
@@ -133,6 +134,24 @@ main.grid {
   font-size: 10px; font-weight: 700; border-radius: 3px;
   color: #0b0e14; background: var(--amber); vertical-align: middle;
 }
+.pos-table .sl-cell { color: var(--red); }
+.pos-table .tp-cell { color: var(--green); }
+.take-btn {
+  padding: 3px 10px; font-size: 11px; font-weight: 700;
+  color: #0b0e14; background: var(--amber);
+  border: none; border-radius: 4px; cursor: pointer;
+  white-space: nowrap;
+}
+.take-btn:hover { filter: brightness(1.15); }
+.take-btn:disabled { opacity: .45; cursor: default; }
+.close-btn {
+  padding: 3px 10px; font-size: 11px; font-weight: 700;
+  color: #fff; background: var(--red);
+  border: none; border-radius: 4px; cursor: pointer;
+  white-space: nowrap;
+}
+.close-btn:hover { filter: brightness(1.15); }
+.close-btn:disabled { opacity: .45; cursor: default; }
 
 .signal-log { list-style: none; overflow-y: auto; max-height: 40vh; font-size: 12px; font-family: "Consolas", monospace; }
 .signal-log li { padding: 5px 4px; border-bottom: 1px dashed var(--border); color: var(--text); }

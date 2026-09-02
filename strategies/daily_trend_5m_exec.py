@@ -45,10 +45,26 @@ def generate_signals(df_features, regime_series=None):
     # Daily regime (ffill'd from the 1D frame) - already on the 5M grid
     d_regime = df_features.get("f_daily_regime", 0.5)
 
-    # LONG: bullish regime + RSI pulled back below 35 + price touched/pierced EMA20
-    long_ok = (d_regime > 0.5) & (rsi14 < settings.EXEC_RSI_LONG) & (low <= ema20_5m)
-    # SHORT: bearish regime + RSI spiked above 65 + price touched 5M EMA20
-    short_ok = (d_regime < 0.5) & (rsi14 > settings.EXEC_RSI_SHORT) & (high >= ema20_5m)
+    # ---- Volatility-conditioned execution thresholds (Phase 14.2) ----
+    # Causal: daily ATR% vs its rolling quantile over ATR_HIGHVOL_WINDOW_5M bars
+    # (~20 trading days). When daily vol is in the top quintile, demand a deeper
+    # pullback (RSI 30/70 instead of 35/65) and use a wider 2.0x DailyATR stop.
+    daily_atr_pct = (df_features["f_macro_atr14"] / df_features["f_macro_close"].replace(0, np.nan))
+    atr_pct_hist = daily_atr_pct.rolling(
+        settings.ATR_HIGHVOL_WINDOW_5M, min_periods=settings.ATR_HIGHVOL_WINDOW_5M // 2
+    ).quantile(settings.ATR_HIGHVOL_QUANTILE)
+    high_vol_mode = (daily_atr_pct >= atr_pct_hist).fillna(False).astype(float)
+    df_features["f_high_vol_mode"] = high_vol_mode
+    df_features["f_sl_atr_mult"] = np.where(
+        high_vol_mode > 0.5, settings.EXEC_SL_DAILY_ATR_HIGHVOL, settings.PAPER_SL_DAILY_ATR)
+
+    rsi_long = np.where(high_vol_mode > 0.5, settings.EXEC_RSI_LONG_HIGHVOL, settings.EXEC_RSI_LONG)
+    rsi_short = np.where(high_vol_mode > 0.5, settings.EXEC_RSI_SHORT_HIGHVOL, settings.EXEC_RSI_SHORT)
+
+    # LONG: bullish regime + RSI pulled back below threshold + price touched/pierced EMA20
+    long_ok = (d_regime > 0.5) & (rsi14 < rsi_long) & (low <= ema20_5m)
+    # SHORT: bearish regime + RSI spiked above threshold + price touched 5M EMA20
+    short_ok = (d_regime < 0.5) & (rsi14 > rsi_short) & (high >= ema20_5m)
 
     signal = pd.Series(0, index=df_features.index, dtype=int)
     signal[short_ok] = -1

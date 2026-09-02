@@ -108,5 +108,26 @@ DAILY_REFRESH_SECONDS = 4 * 3600   # 1D regime refresh cadence (spec: every 4 ho
 PAPER_CIRCUIT_BREAKER_USD = -50.0  # halt paper session below this daily P&L
 PAPER_SL_DAILY_ATR = 1.5       # SL = 1.5 x DAILY ATR (same as backtest exit)
 
+# ---------------------------------------------------------------------------
+# Phase 14.2: risk hardening (concurrency, correlation, vol-conditioned params)
+# ---------------------------------------------------------------------------
+# Portfolio-level limits (SOL/XRP/ADA/XLM are 0.8+ correlated => effectively 1 bet x4)
+MAX_CONCURRENT_POSITIONS = 2          # at most 2 positions open at once across the universe
+CORRELATION_VETO_THRESHOLD = 0.7      # veto a new entry vs an open position above this corr
+CORR_RETURN_WINDOW = 20               # rolling window (5m log-returns) for the veto
+
+# Volatility-conditioned execution: when daily ATR% sits in the top 20% of its
+# rolling 20-day range, widen the RSI triggers and the SL to avoid churn.
+ATR_HIGHVOL_LOOKBACK = 20             # daily candles for the ATR% range
+ATR_HIGHVOL_QUANTILE = 0.80           # top 20% of the range => high-vol mode
+ATR_HIGHVOL_WINDOW_5M = 5760          # 20 daily x 288 5m bars (causal rolling window)
+EXEC_RSI_LONG_HIGHVOL = 30            # RSI long trigger in high-vol mode (default 35)
+EXEC_RSI_SHORT_HIGHVOL = 70           # RSI short trigger in high-vol mode (default 65)
+EXEC_SL_DAILY_ATR_HIGHVOL = 2.0       # SL multiplier in high-vol mode (default 1.5)
+
+# Circuit breakers
+DAILY_HALT_PCT = -0.05                # halt when daily P&L < -5% of starting equity
+MAX_DD_HALT_PCT = -0.15               # halt when peak-to-trough equity drawdown > -15%
+
 for d in (DATA_DIR, MODEL_DIR, LOG_DIR):
     os.makedirs(d, exist_ok=True)

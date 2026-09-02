@@ -4,7 +4,12 @@ ALPHA lives on the 1D chart (Daily EMA20/ATR14 regime), EXECUTION on the 5M char
 (RSI14/EMA20 pullback triggers). Daily ATR sizes the stop/trail; no time stop - hold
 as long as the daily regime is intact.
 
-Report RAW vs EXECUTION-COUNCIL, each GROSS (0 fees) and NET (settings.FEE_RATE).
+Phase 14.2 hard conditioning:
+  * Vol-conditioned execution (RSI 30/70 + 2.0x DailyATR stop in top-quintile vol).
+  * Portfolio constraints: MAX_CONCURRENT_POSITIONS + CORRELATION_VETO_THRESHOLD.
+  * -15% max drawdown circuit breaker halts the walk-forward.
+
+Report RAW, each GROSS (0 fees) and NET (settings.FEE_RATE).
 
 Usage:
     python scripts/run_phase11.py             # full walk-forward (all folds)
@@ -20,17 +25,17 @@ from rich.table import Table
 
 from config import settings
 from backtest.engine import WalkForwardBacktest
-from council.agents import execution_council
 
 console = Console()
 
 EXIT_CFG = {
-    "sl_atr": settings.EXEC_SL_DAILY_ATR,       # SL = 1.5x DAILY ATR
-    "be_atr": 2.0,                               # stop -> breakeven once 2x ATR in favor
-    "trail_atr": settings.EXEC_TRAIL_DAILY_ATR,  # trail 2x DAILY ATR behind post-entry HH/LL
-    "time_stop": None,                           # NO time stop
-    "atr_col": "f_macro_atr14",                  # exit math on the DAILY ATR
-    "regime_col": "f_daily_regime",              # hold as long as daily regime is intact
+    "sl_atr": settings.PAPER_SL_DAILY_ATR,      # base SL = 1.5x DAILY ATR
+    "sl_atr_col": "f_sl_atr_mult",              # vol-conditioned multiplier column
+    "be_atr": 2.0,                              # stop -> breakeven once 2x ATR in favor
+    "trail_atr": settings.EXEC_TRAIL_DAILY_ATR, # trail 2x DAILY ATR behind post-entry HH/LL
+    "time_stop": None,                          # NO time stop
+    "atr_col": "f_macro_atr14",                 # exit math on the DAILY ATR
+    "regime_col": "f_daily_regime",             # hold as long as daily regime is intact
 }
 
 
@@ -57,13 +62,15 @@ def _report(name, result):
         t.add_row(k, str(m.get(k)))
     t.add_row("avg_win_pct", f"{avg_win:.2f}")
     t.add_row("exit_reasons", str(dict(reasons)))
+    if result.halted:
+        t.add_row("halted", str(result.halt_cause))
     console.print(t)
 
 
-def _run(fee_rate, council, label, smoke=False):
+def _run(fee_rate, label, smoke=False):
     console.print(f"[dim]running: {label} (fee={fee_rate})...[/]")
     bt = WalkForwardBacktest(symbols=settings.SYMBOLS, data_cache=True,
-                             fee_rate=fee_rate, council=council, exit_cfg=EXIT_CFG)
+                             fee_rate=fee_rate, exit_cfg=EXIT_CFG)
     if smoke:
         # shrink the walk-forward windows so a sanity run is quick (~1 fold)
         settings.WALK_TRAIN_CANDLES = 2000
@@ -79,12 +86,9 @@ def main():
                   "(ALPHA 1D / EXEC 5M) ===[/]")
     t0 = time.time()
     smoke = "--smoke" in sys.argv
-    council = execution_council()
 
-    _run(0.0, None, "GROSS raw", smoke=smoke)
-    _run(0.0, council, "GROSS + execution_council", smoke=smoke)
-    _run(settings.FEE_RATE, None, "NET raw", smoke=smoke)
-    _run(settings.FEE_RATE, council, "NET + execution_council", smoke=smoke)
+    _run(0.0, "GROSS raw", smoke=smoke)
+    _run(settings.FEE_RATE, "NET raw", smoke=smoke)
 
     console.print(f"\n[dim]Elapsed {time.time()-t0:.1f}s[/]")
     console.print("[bold yellow]Gate: GROSS PF > 1.0 AND NET PF > 1.0 required to go live.[/]")
