@@ -1,9 +1,15 @@
 """MIMIR-9: Brutal walk-forward backtest engine.
 
 Discipline:
-  * NO full-sample fitting. HMM regime model is re-fit on each TRAIN window only.
-  * Every indicator at bar i uses data <= i (causal rolling). Signals evaluated on
+  * NO full-sample fitting. The active Phase 11 pipeline does not use the HMM
+    (its features were removed from the active feature matrix); HMM fitting is
+    no longer performed here (kept only in legacy research code).
+  * Every indicator at bar i uses data <= i (causal rolling, including the
+    daily macro alignment in features/microstructure.py). Signals evaluated on
     bar i data, filled at the bar i close => no look-ahead.
+  * Trailing-stop excursions use the prior-bar HH/LL for the stop tested on
+    the current bar (the current bar updates the excursion only after the
+    exit test), avoiding same-bar look-ahead.
   * Entry: close[i] * (1 +/- slippage). Exit: chandelier stop or close.
   * Fees (taker 0.1%/side) + slippage model applied to EVERY trade.
   * Results reported EXACTLY as computed - no cosmetic padding.
@@ -16,7 +22,6 @@ import json
 import re
 
 from config import settings
-from features.regime import RegimeModel, _build_regime_obs
 from features.microstructure import compute_feature_matrix
 from strategies.daily_trend_5m_exec import generate_signals
 from features.indicators import atr
@@ -24,7 +29,9 @@ from features.indicators import atr
 
 def _minutes_per_candle():
     """Minutes per primary candle from settings.TIMEFRAME (e.g. '1h' -> 60)."""
-    m = re.match(r"(\d+)([smhd])", settings.TIMEFRAME)
+    m = re.fullmatch(r"(\d+)([smhd])", settings.TIMEFRAME)
+    if not m:
+        raise ValueError(f"Unsupported TIMEFRAME: {settings.TIMEFRAME!r}")
     mult = {"s": 1 / 60, "m": 1, "h": 60, "d": 1440}[m.group(2)]
     return int(m.group(1)) * mult
 
@@ -46,15 +53,11 @@ class Trade:
 
 def slippage_model(order_units, bar_volume_1m, base=settings.BASE_SLIPPAGE,
                    penalty=settings.SLIPPAGE_VOL_PENALTY, cap=0.01):
-    vol = max(bar_volume_1m, 1e-9)
-    return min(base + (order_units / vol) * penalty, cap)
-
-
-def _fit_hmm_on_train(train_df):
-    """Fit HMM on a raw OHLCV train frame; returns (model, train_regime_frame)."""
-    hmm = RegimeModel()
-    train_reg = hmm.fit_predict(train_df)
-    return hmm, train_reg
+    units = abs(float(order_units))
+    volume = float(bar_volume_1m)
+    if not np.isfinite(units) or not np.isfinite(volume) or volume < 0:
+        raise ValueError("slippage inputs must be finite with non-negative volume")
+    return min(base + (units / max(volume, 1e-9)) * penalty, cap)
 
 
 class WalkForwardBacktest:
@@ -73,6 +76,16 @@ class WalkForwardBacktest:
         the active pipeline runs pure Phase 11 signals with no agent or ML gating.
         """
         self.symbols = symbols or settings.SYMBOLS
+        if capital <= 0 or not np.isfinite(capital):
+            raise ValueError("capital must be positive and finite")
+        if fee_rate < 0 or not np.isfinite(fee_rate):
+            raise ValueError("fee_rate must be finite and non-negative")
+        if not (0 < position_fraction <= 1):
+            raise ValueError("position_fraction must be in (0, 1]")
+        if train_candles <= 0 or test_candles <= 0 or step_candles <= 0:
+            raise ValueError("walk-forward candle counts must be positive")
+        if step_candles < test_candles:
+            raise ValueError("step_candles must be >= test_candles to avoid overlapping folds")
         self.capital = capital
         self.fee_rate = fee_rate
         self.allow_short = allow_short
@@ -93,17 +106,14 @@ class WalkForwardBacktest:
             data[sym] = load_multi_timeframe(sym, cache=self.data_cache)
         return data
 
-    @staticmethod
-    def _folds(total_len):
-        """Return list of (train_start, test_start, test_end)."""
+    def _folds(self, total_len):
+        """Return list of (train_start, test_start, test_end) for this instance."""
         folds = []
-        t = settings.WALK_TRAIN_CANDLES
-        test = settings.WALK_TEST_CANDLES
-        step = settings.WALK_STEP_CANDLES
         start = 0
-        while start + t + test <= total_len:
-            folds.append((start, start + t, start + t + test))
-            start += step
+        while start + self.train_candles + self.test_candles <= total_len:
+            folds.append((start, start + self.train_candles,
+                          start + self.train_candles + self.test_candles))
+            start += self.step_candles
         return folds
 
     # ------------------------------------------------------------ simulation
@@ -153,6 +163,7 @@ class WalkForwardBacktest:
             sig_i = sig["signal"].iloc[i]
             px = close.iloc[i]
             vol_1m = volume.iloc[i] / max(_minutes_per_candle(), 1.0)
+            exited_this_bar = False
 
             # ---------- manage existing position ----------
             if units != 0 and side != 0:
@@ -164,9 +175,9 @@ class WalkForwardBacktest:
                     # asymmetric trend-following stop (Phase 9):
                     # initial SL 2x ATR; once 2x ATR in favor stop -> breakeven,
                     # then trail 3x ATR behind the post-entry HH/LL; 48h time exit.
-                    if i > entry_idx:
-                        entry_hh = max(entry_hh, high.iloc[i])
-                        entry_ll = min(entry_ll, low.iloc[i])
+                    # The stop tested on bar i uses the excursion through bar i-1;
+                    # bar i's high/low only update entry_hh/entry_ll AFTER the
+                    # exit check below (no same-bar look-ahead).
                     atr_i = atr_series.iloc[i] if np.isfinite(atr_series.iloc[i]) else entry_atr
                     sl_lvl = entry_price - entry_sl_mult * entry_atr
                     if side == 1:
@@ -207,39 +218,42 @@ class WalkForwardBacktest:
                                 elif side == -1 and reg_i >= 0.5:
                                     exit_price = px
                                     reason = "regime_exit"
+                    if exit_price is None and i > entry_idx:
+                        entry_hh = max(entry_hh, high.iloc[i])
+                        entry_ll = min(entry_ll, low.iloc[i])
                 elif self.exit_cfg is not None:                    # fixed SL/TP anchored to entry-bar ATR + time stop
                     sl_dist = entry_sl_mult * entry_atr
-                    tp_dist = self.exit_cfg["tp_atr"] * entry_atr
+                    tp_atr = self.exit_cfg.get("tp_atr")
+                    tp_dist = tp_atr * entry_atr if tp_atr is not None else None
                     if side == 1:
                         sl_lvl = entry_price - sl_dist
-                        tp_lvl = entry_price + tp_dist
                         hit_sl = low.iloc[i] <= sl_lvl
-                        hit_tp = high.iloc[i] >= tp_lvl
+                        hit_tp = tp_dist is not None and high.iloc[i] >= entry_price + tp_dist
                         if hit_sl:
                             exit_price = sl_lvl if openp.iloc[i] > sl_lvl else openp.iloc[i]
                             reason = "stop_loss"
                         elif hit_tp:
+                            tp_lvl = entry_price + tp_dist
                             exit_price = tp_lvl if openp.iloc[i] < tp_lvl else openp.iloc[i]
                             reason = "take_profit"
                     else:
                         sl_lvl = entry_price + sl_dist
-                        tp_lvl = entry_price - tp_dist
                         hit_sl = high.iloc[i] >= sl_lvl
-                        hit_tp = low.iloc[i] <= tp_lvl
+                        hit_tp = tp_dist is not None and low.iloc[i] <= entry_price - tp_dist
                         if hit_sl:
                             exit_price = sl_lvl if openp.iloc[i] < sl_lvl else openp.iloc[i]
                             reason = "stop_loss"
                         elif hit_tp:
+                            tp_lvl = entry_price - tp_dist
                             exit_price = tp_lvl if openp.iloc[i] > tp_lvl else openp.iloc[i]
                             reason = "take_profit"
                     if exit_price is None and time_hit:
                         exit_price = px
                         reason = "time_stop"
                 else:
-                    # trailing chandelier anchored to the trade's own excursion since entry
-                    if i > entry_idx:
-                        entry_hh = max(entry_hh, high.iloc[i])
-                        entry_ll = min(entry_ll, low.iloc[i])
+                    # trailing chandelier anchored to the trade's own excursion
+                    # through the PRIOR bar; current bar updates HH/LL after the
+                    # exit test (no same-bar look-ahead).
                     atr_i = atr_series.iloc[i] if np.isfinite(atr_series.iloc[i]) else 0.0
                     if side == 1:
                         chand = entry_hh - CHANDELIER_MULT * atr_i
@@ -255,6 +269,12 @@ class WalkForwardBacktest:
                     elif (i - entry_idx) >= settings.TIME_STOP:
                         exit_price = px
                         reason = "time_stop"
+                    if exit_price is None and i > entry_idx:
+                        entry_hh = max(entry_hh, high.iloc[i])
+                        entry_ll = min(entry_ll, low.iloc[i])
+                if exit_price is None and i == len(fmat) - 1:
+                    exit_price = px
+                    reason = "end_of_window"
                 if exit_price is not None:
                     slip = slippage_model(abs(units), vol_1m)
                     exit_px = exit_price * (1 - side * slip)
@@ -266,13 +286,14 @@ class WalkForwardBacktest:
                         cash -= qty + exit_fee
                     gross_pct = (exit_px - entry_price) / entry_price * side * 100.0
                     risk_pct = abs(entry_price - initial_stop) / entry_price
-                    r_mult = (gross_pct / 100.0) / risk_pct if risk_pct > 0 else 0.0
                     trade_pnl_usd = entry_notional * (gross_pct / 100.0) - (entry_fee + exit_fee)
+                    net_pct = trade_pnl_usd / entry_notional * 100.0
+                    r_mult = (net_pct / 100.0) / risk_pct if risk_pct > 0 else 0.0
                     trades.append(Trade(
                         symbol=symbol, side=side,
                         entry_time=index[entry_idx], exit_time=ts,
                         entry_price=entry_price, exit_price=exit_px,
-                        pnl_pct=gross_pct, pnl_usd=trade_pnl_usd,
+                        pnl_pct=net_pct, pnl_usd=trade_pnl_usd,
                         r_multiple=r_mult, hold_candles=i - entry_idx,
                         exit_reason=reason, council_score=None,
                         ml_prob=None, signal_id=entry_signal_id,
@@ -282,12 +303,17 @@ class WalkForwardBacktest:
                         entry_idx=entry_idx, exit_idx=i))
                     units = 0.0
                     side = 0
+                    exited_this_bar = True
 
             # ---------- new entry ----------
-            if units == 0 and sig_i != 0 and i not in skip_entries:
+            if (units == 0 and not exited_this_bar and sig_i != 0
+                    and i not in skip_entries and i < len(fmat) - 1):
                 new_side = int(sig_i)
-                if new_side != -1 or self.allow_short:
-                    slip = slippage_model(1.0, vol_1m)
+                base = equity_now(px)
+                if (new_side != -1 or self.allow_short) and base > 0.0 and np.isfinite(px) and px > 0.0:
+                    notional = base * self.position_fraction
+                    # Size entry slippage with the order actually being placed.
+                    slip = slippage_model(notional / px, vol_1m)
                     entry_px = px * (1 + new_side * slip)
                     atr_i = atr_series.iloc[i] if np.isfinite(atr_series.iloc[i]) else 0.0
                     if self.exit_cfg is not None:
@@ -310,30 +336,32 @@ class WalkForwardBacktest:
                         entry_sl_mult = atr_mult
                     risk_pct = abs(entry_px - init_stop) / entry_px
                     if risk_pct >= 0.003:  # require at least 0.3% initial risk
-                        base = equity_now(px)
-                        if base > 0.0:
-                            notional = base * self.position_fraction
-                            u = notional / entry_px
-                            entry_fee = notional * self.fee_rate
-                            if new_side == 1:      # long: buy inventory
-                                cash -= notional + entry_fee
-                                units = u
-                            else:                  # short: sell to open
-                                cash += notional - entry_fee
-                                units = -u
-                            side = new_side
-                            entry_price = entry_px
-                            entry_idx = i
-                            initial_stop = init_stop
-                            entry_hh = high.iloc[i]
-                            entry_ll = low.iloc[i]
-                            entry_notional = notional
-                            # metadata for tracking DB
-                            entry_signal_id = uuid.uuid4().hex
-                            entry_regime = sig.get("regime", pd.Series(0, index=index)).iloc[i]
-                            feats = {c: (None if pd.isna(fmat.iloc[i][c]) else float(fmat.iloc[i][c]))
-                                     for c in fmat.columns if c.startswith("f_") and c != "f_fwd_ret"}
-                            entry_features_json = json.dumps(feats)
+                        u = notional / entry_px
+                        entry_fee = notional * self.fee_rate
+                        if new_side == 1:      # long: buy inventory
+                            cash -= notional + entry_fee
+                            units = u
+                        else:                  # short: sell to open
+                            cash += notional - entry_fee
+                            units = -u
+                        side = new_side
+                        entry_price = entry_px
+                        entry_idx = i
+                        initial_stop = init_stop
+                        entry_hh = high.iloc[i]
+                        entry_ll = low.iloc[i]
+                        entry_notional = notional
+                        # metadata for tracking DB
+                        entry_signal_id = uuid.uuid4().hex
+                        if "f_daily_regime" in fmat.columns:
+                            reg_val = fmat["f_daily_regime"].iloc[i]
+                            entry_regime = (("BULL" if reg_val > 0.5 else "BEAR")
+                                            if np.isfinite(reg_val) else None)
+                        else:
+                            entry_regime = None
+                        feats = {c: (None if pd.isna(fmat.iloc[i][c]) else float(fmat.iloc[i][c]))
+                                 for c in fmat.columns if c.startswith("f_") and c != "f_fwd_ret"}
+                        entry_features_json = json.dumps(feats)
 
             # equity mark
             eq = equity_now(px)
@@ -356,40 +384,42 @@ class WalkForwardBacktest:
         c = float(w[a].corr(w[b]))
         return c if np.isfinite(c) else None
 
-    def _apply_portfolio_constraints(self, trades_by_sym, logret_df, test_index):
+    def _apply_portfolio_constraints(self, trades_by_sym, logret_df):
         """Decide which candidate entries survive:
           1. MAX_CONCURRENT_POSITIONS (hard cap on simultaneous positions)
-          2. CORRELATION_VETO_THRESHOLD vs every currently open symbol
+          2. correlation exposure vs every currently open symbol
 
-        Returns {symbol: set(entry_idx)} of entries to reject. Entries are walked
-        in entry-time order so decisions are deterministic and causal."""
+        Returns {symbol: set(entry_idx)} of entries to reject. Rejections cover the
+        candidate's whole holding period so a persistent signal cannot bypass a
+        veto on the next bar. Timestamps, not per-symbol row offsets, define overlap."""
         rejected = {}
-        open_until = {}                       # symbol -> exit_idx
+        open_until = {}                       # symbol -> (exit_time, side)
         events = []
         for sym, trs in trades_by_sym.items():
             for tr in trs:
-                events.append((tr.entry_idx, sym, tr))
+                events.append((tr.entry_time, sym, tr))
         events.sort(key=lambda e: (e[0], e[1]))
-        for entry_idx, sym, tr in events:
+        for entry_time, sym, tr in events:
             for s in list(open_until.keys()):      # release closed positions first
-                if open_until[s] <= entry_idx:
+                if open_until[s][0] <= entry_time:
                     del open_until[s]
             if sym in open_until:
                 continue
+            reject = False
             if len(open_until) >= settings.MAX_CONCURRENT_POSITIONS:
-                rejected.setdefault(sym, set()).add(entry_idx)
+                reject = True
+            else:
+                for other, (_, other_side) in open_until.items():
+                    c = self._corr_at(logret_df, sym, other, entry_time)
+                    # Same-direction correlated exposure adds risk; opposite
+                    # directions are a partial hedge and should not be vetoed.
+                    if c is not None and c * tr.side * other_side > settings.CORRELATION_VETO_THRESHOLD:
+                        reject = True
+                        break
+            if reject:
+                rejected.setdefault(sym, set()).update(range(tr.entry_idx, tr.exit_idx + 1))
                 continue
-            ts = test_index[entry_idx]
-            veto = False
-            for other in list(open_until.keys()):
-                c = self._corr_at(logret_df, sym, other, ts)
-                if c is not None and c > settings.CORRELATION_VETO_THRESHOLD:
-                    veto = True
-                    break
-            if veto:
-                rejected.setdefault(sym, set()).add(entry_idx)
-                continue
-            open_until[sym] = tr.exit_idx
+            open_until[sym] = (tr.exit_time, tr.side)
         return rejected
 
     # ------------------------------------------------------------ orchestrator
@@ -418,23 +448,16 @@ class WalkForwardBacktest:
             for sym in self.symbols:
                 df5 = data[sym]["df"].iloc[ts:te_end]
                 macro = data[sym]["macro"]
-                # HMM fit on train portion only (walk-forward discipline)
-                train_df = df5.iloc[:te_start - ts]
-                hmm, train_reg = _fit_hmm_on_train(train_df)
-                test_df = df5.iloc[te_start - ts:]
-                # regime on test window uses the TRAIN-FITTED model + stored scaler
-                test_obs = _build_regime_obs(test_df)
-                test_reg = pd.DataFrame(index=test_obs.index)
-                test_reg["regime"] = hmm.predict_regime(test_obs)
-                test_reg["p_highvol"] = hmm.predict_regime_prob(test_obs)
-                test_reg["p_lowvol"] = 1.0 - test_reg["p_highvol"]
-
+                # The active Phase 11 strategy does not use HMM regime labels
+                # (HMM-derived features were removed from the feature matrix),
+                # so no per-fold HMM fitting/prediction is needed here.
+                #
                 # features on train+test concatenated (causal warm-up), slice test only
                 fmat_full = compute_feature_matrix(df5, macro)
-                reg_full = pd.concat([train_reg, test_reg]).sort_index()
-                sig_full = generate_signals(fmat_full, regime_series=reg_full["regime"])
+                sig_full = generate_signals(fmat_full)
 
-                test_mask = fmat_full.index >= test_reg.index[0]
+                test_start_ts = df5.index[te_start - ts]
+                test_mask = fmat_full.index >= test_start_ts
                 fmat = fmat_full[test_mask]
                 sig = sig_full[test_mask]
                 # drop only rows that still have NaN in trading-critical columns
@@ -449,7 +472,6 @@ class WalkForwardBacktest:
 
             # aligned log-return grid for the correlation veto
             logret_df = pd.concat({s: p[2] for s, p in prepared.items()}, axis=1).sort_index()
-            test_index = prepared[self.symbols[0]][0].index
 
             # ---- pass 1: unconstrained candidate trades (entry/exit windows)
             candidates = {}
@@ -459,7 +481,7 @@ class WalkForwardBacktest:
                 candidates[sym] = trs
 
             # ---- portfolio constraint pass (max concurrent + correlation veto)
-            rejected = self._apply_portfolio_constraints(candidates, logret_df, test_index)
+            rejected = self._apply_portfolio_constraints(candidates, logret_df)
 
             # ---- pass 2: constrained simulation
             fold_trades = []
@@ -485,9 +507,10 @@ class WalkForwardBacktest:
                 equity_frames.append(eq_series)
                 # carry the realized portfolio value into the next fold (compounding)
                 running_capital = float(eq_series.iloc[-1])
-                # -15% max drawdown circuit breaker (peak-to-trough equity)
-                peak_equity = max(peak_equity, float(eq_series.max()))
-                dd_min = float(((eq_series - peak_equity) / peak_equity).min())
+                # -15% max drawdown circuit breaker (causal peak-to-trough equity)
+                running_peak = eq_series.cummax().clip(lower=peak_equity)
+                dd_min = float(((eq_series - running_peak) / running_peak).min())
+                peak_equity = max(peak_equity, float(eq_series.iloc[-1]))
                 if dd_min <= settings.MAX_DD_HALT_PCT:
                     self.halted = True
                     self.halt_cause = (f"max drawdown halt: dd={dd_min * 100:.2f}% "
@@ -533,7 +556,7 @@ class BacktestResult:
         expectancy = r.mean() if len(r) else 0.0
         std_r = r.std(ddof=1) if len(r) > 1 else 1.0
         sqn = (expectancy / std_r) * np.sqrt(len(r)) if std_r > 0 else 0.0
-        peak = eq.cummax()
+        peak = eq.cummax().clip(lower=self.initial_capital)
         dd = ((eq - peak) / peak).min() if len(eq) else 0.0
         n = len(tr)
         win_rate = (len(wins) / n) if n else 0.0

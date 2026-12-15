@@ -4,7 +4,8 @@ const BINANCE_SYMBOLS = { SOL: "SOLUSDT", XRP: "XRPUSDT", ADA: "ADAUSDT", XLM: "
 const PAIRS = ["SOL", "XRP", "ADA", "XLM"];
 
 let currentPair = "SOL";
-let lastSignalCount = 0;
+let lastSignalText = null;
+let signalsInitialized = false;
 let chart = null;
 let candleSeries = null;
 let emaSeries = null;
@@ -82,7 +83,7 @@ function createChart() {
   loadPair(currentPair);
 }
 
-async function loadPair(pair) {
+async function loadPair(pair, fit = true) {
   try {
     const res = await fetch(`/api/klines/${BINANCE_SYMBOLS[pair]}`);
     if (!res.ok) throw new Error("HTTP " + res.status);
@@ -93,20 +94,21 @@ async function loadPair(pair) {
     bbUpperSeries.setData(data.bb_upper);
     bbLowerSeries.setData(data.bb_lower);
 
-    // volume bars colored by candle direction, semi-transparent
-    const vol = (data.candles || []).map((c, i) => {
-      const v = data.volume && data.volume[i] ? data.volume[i].value : 0;
+    // map volume by timestamp so NaN-skipped/uneven series stay aligned
+    const volByTime = new Map((data.volume || []).map(v => [v.time, v.value]));
+    const vol = (data.candles || []).map(c => {
+      const v = volByTime.has(c.time) ? volByTime.get(c.time) : 0;
       return {
         time: c.time,
         value: v,
-        color: c.close >= c.open ? "rgba(0, 230, 118, 0.35)" : "rgba(255, 82, 82, 0.35)"
+        color: c.close >= c.open ? "rgba(0, 230, 118, 0.35)" : "rgba(255, 82, 82, 0.25)"
       };
     });
     volumeSeries.setData(vol);
 
     rsiSeries.setData(data.rsi);
     zscoreSeries.setData(data.zscore);
-    chart.timeScale().fitContent();
+    if (fit) chart.timeScale().fitContent();
   } catch (e) {
     console.error("klines load failed:", e);
   }
@@ -155,6 +157,86 @@ function renderScanner(state) {
     }
     tb.appendChild(tr);
   });
+}
+
+function renderIntelligence(intel) {
+  const el = document.getElementById("intel-panel");
+  if (!el) return;
+  el.innerHTML = "";
+  const symbols = (intel && intel.symbols) || {};
+  const pairs = PAIRS.filter(p => symbols[p]);
+  if (!pairs.length) {
+    const empty = document.createElement("div");
+    empty.className = "intel-empty";
+    empty.textContent = "No intelligence snapshot yet";
+    el.appendChild(empty);
+    return;
+  }
+  const triggerLabels = {
+    long_pullback_trigger: "LONG PULLBACK TRIGGER (info only)",
+    short_pullback_trigger: "SHORT PULLBACK TRIGGER (info only)",
+    none: "No active trigger",
+    unknown: "Data unavailable"
+  };
+  pairs.forEach(p => {
+    const c = symbols[p];
+    const row = document.createElement("div");
+    row.className = "intel-row";
+    row.title = (c.evidence || []).map(e => e.detail).join("\n");
+
+    const left = document.createElement("div");
+    left.className = "intel-main";
+    const sym = document.createElement("span");
+    sym.className = "intel-sym";
+    sym.textContent = p;
+    const state = document.createElement("span");
+    const t = (c.trigger && c.trigger.state) || "unknown";
+    state.textContent = triggerLabels[t] || t;
+    state.className = "intel-state " +
+      (t === "long_pullback_trigger" ? "bull" : t === "short_pullback_trigger" ? "bear" : "muted");
+    left.appendChild(sym);
+    left.appendChild(state);
+
+    const right = document.createElement("div");
+    right.className = "intel-tags";
+    const reg = c.regime || "--";
+    const regTag = document.createElement("span");
+    regTag.className = "intel-tag " + (reg === "BULL" ? "bull" : reg === "BEAR" ? "bear" : "");
+    regTag.textContent = reg;
+    right.appendChild(regTag);
+    if (c.high_vol_mode === true) {
+      const hv = document.createElement("span");
+      hv.className = "intel-tag warn";
+      hv.textContent = "HIGH VOL";
+      right.appendChild(hv);
+    }
+    const dq = c.data_quality || {};
+    if (dq.status && dq.status !== "ok") {
+      const dqTag = document.createElement("span");
+      dqTag.className = "intel-tag warn";
+      dqTag.textContent = dq.status.toUpperCase();
+      right.appendChild(dqTag);
+    }
+    if (dq.stale === true) {
+      const st = document.createElement("span");
+      st.className = "intel-tag warn";
+      st.textContent = "STALE";
+      right.appendChild(st);
+    }
+    row.appendChild(left);
+    row.appendChild(right);
+    el.appendChild(row);
+  });
+  const note = document.createElement("div");
+  note.className = "intel-note";
+  const changes = intel.changes || {};
+  if (changes.available && changes.events && changes.events.length) {
+    note.textContent = `Read-only · ${changes.events.length} change(s): ` +
+      changes.events.map(e => `${e.pair} ${e.field} ${e.from}→${e.to}`).join(", ");
+  } else {
+    note.textContent = "Read-only research context — never places orders";
+  }
+  el.appendChild(note);
 }
 
 function renderPositions(activePositions) {
@@ -261,16 +343,24 @@ function onPayload(payload) {
   const state = payload.state || {};
   renderRegime(state);
   renderScanner(state);
+  renderIntelligence(payload.intelligence);
   renderPositions(payload.active_positions);
   renderLog(payload.signals);
   renderMetrics(payload.metrics, payload.session_metrics);
 
-  // flash AMBER when a NEW signal fires
-  const n = (payload.signals || []).length;
-  if (n > lastSignalCount) {
+  // flash AMBER when a NEW signal fires (compare newest entry text because
+  // the server caps the log length, so a length check stops working at 50)
+  const sigs = payload.signals || [];
+  const newest = sigs.length ? sigs[sigs.length - 1] : null;
+  if (!signalsInitialized) {
+    signalsInitialized = true;
+    lastSignalText = newest;
+  } else if (newest && newest !== lastSignalText) {
     flashScreen();
+    lastSignalText = newest;
+  } else if (newest !== lastSignalText) {
+    lastSignalText = newest;
   }
-  lastSignalCount = n;
 
   // keep clock ticking
   document.getElementById("clock").textContent = new Date().toLocaleTimeString("en-GB");
@@ -292,7 +382,7 @@ document.querySelectorAll(".pair-btn").forEach(btn => {
     document.querySelectorAll(".pair-btn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     currentPair = btn.dataset.pair;
-    if (chart) loadPair(currentPair);
+    if (chart) loadPair(currentPair, true);
   });
 });
 
@@ -365,6 +455,10 @@ function init() {
   createChart();
   setupResize();
   connectWS();
+  // keep candles/indicators fresh without resetting the user's zoom/pan
+  setInterval(() => {
+    if (chart && currentPair) loadPair(currentPair, false);
+  }, 30000);
 }
 
 if (document.readyState === "loading") {

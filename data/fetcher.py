@@ -15,9 +15,11 @@ from config import settings
 
 
 def _new_exchange():
-    ex = getattr(ccxt, settings.EXCHANGE)({"enableRateLimit": True, "timeout": 30000})
-    if settings.EXCHANGE_OPTIONS.get("defaultType"):
-        ex.options["defaultType"] = settings.EXCHANGE_OPTIONS["defaultType"]
+    options = dict(settings.EXCHANGE_OPTIONS)
+    default_type = options.get("defaultType")
+    ex = getattr(ccxt, settings.EXCHANGE)(options)
+    if default_type:
+        ex.options["defaultType"] = default_type
     return ex
 
 
@@ -28,11 +30,18 @@ def fetch_ohlcv(symbol, timeframe=settings.TIMEFRAME, limit=settings.OHLCV_LIMIT
     Paginates FORWARD from the request window start. When no `since` is given we
     compute ts_start = now - N*candle_ms so we always land the most recent N candles.
     """
+    if limit is None or limit <= 0:
+        raise ValueError("limit must be a positive integer")
+
     cache_path = os.path.join(settings.DATA_DIR, f"{symbol.replace('/', '_')}_{timeframe}_{limit}.csv")
     if cache and os.path.exists(cache_path):
-        df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
-        if time.time() - os.path.getmtime(cache_path) < 6 * 3600:
-            return df
+        try:
+            df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
+            if time.time() - os.path.getmtime(cache_path) < 6 * 3600 and len(df):
+                return df
+        except (OSError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as e:
+            print(f"[fetcher] ignoring unreadable cache {cache_path}: {type(e).__name__} {e}")
+
     ex = _new_exchange()
     # candle interval in ms for the requested timeframe
     parts = list(map(int, re.findall(r"[0-9]+(?=[smhdwMy])", timeframe)))
@@ -45,25 +54,34 @@ def fetch_ohlcv(symbol, timeframe=settings.TIMEFRAME, limit=settings.OHLCV_LIMIT
         since = now_ms - (limit + 100) * candle_ms  # request a bit extra past the window
 
     all_rows = []
-    current_since = since
-    page = min(limit or 1500, 1500)
-    if page < 1500:
-        # small limits still need full forward pagination so we land the most
-        # recent `limit` candles (a single page anchored at `since` returns the
-        # OLDEST limit candles inside the window, missing the present).
-        page = 1500
-    while len(all_rows) < (limit or 1500):
+    current_since = int(since)
+    page = 1500
+    max_pages = (limit + page - 1) // page + 5
+    for _ in range(max_pages):
+        if len(all_rows) >= limit:
+            break
         rows = ex.fetch_ohlcv(symbol, timeframe, since=current_since, limit=page)
         if not rows:
             break
+        last_ts = int(rows[-1][0])
+        if last_ts < current_since:
+            raise RuntimeError(
+                f"Exchange did not advance pagination for {symbol} {timeframe}; "
+                "aborting to avoid an infinite loop")
         all_rows.extend(rows)
-        last_ts = rows[-1][0]
         current_since = last_ts + 1
         time.sleep(ex.rateLimit / 1000.0)
     if not all_rows:
         raise RuntimeError(f"No OHLCV data returned for {symbol} {timeframe}")
     df = pd.DataFrame(all_rows, columns=["ts", "open", "high", "low", "close", "volume"])
     df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+    for col in ("open", "high", "low", "close", "volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.replace([np.inf, -np.inf], np.nan).dropna()
+    df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1)]
+    df = df[df["high"] >= df["low"]]
+    if df.empty:
+        raise RuntimeError(f"No valid OHLCV rows returned for {symbol} {timeframe}")
     df = df.drop_duplicates(subset="ts").set_index("ts").sort_index()
     df = df.iloc[-limit:]
     if cache:

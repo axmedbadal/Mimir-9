@@ -20,8 +20,9 @@ def rsi(series, period=14):
     avg_gain = gain.ewm(alpha=1.0 / period, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1.0 / period, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0.0, np.nan)
-    rsi = 100.0 - (100.0 / (1.0 + rs))
-    return rsi.fillna(50.0)
+    values = 100.0 - (100.0 / (1.0 + rs))
+    values = values.mask((avg_loss == 0.0) & (avg_gain > 0.0), 100.0)
+    return values.fillna(50.0)
 
 
 def true_range(df):

@@ -1,15 +1,16 @@
 # MIMIR-9 — System Report
 
-> Full documentation of the MIMIR-9 trading platform: real-data feature engineering,
-> HMM volatility regimes, a Council of voting agents, a Transformer "Oracle", brutal
-> walk-forward backtesting, persistent paper trading, and a self-hosted live web dashboard.
+> Full documentation of the MIMIR-9 trading platform: real-data causal feature
+> engineering, a research HMM/Council/Oracle stack, the Phase 11 daily-alpha /
+> 5M-execution strategy, brutal walk-forward backtesting, persistent paper trading,
+> a self-hosted live web dashboard, and the Phase 14.2 risk-hardening layer.
 
 ---
 
 ## 1. What MIMIR-9 Is
 
-MIMIR-9 is an end-to-end quantitative trading platform for crypto **spot** markets.
-It was built in discrete phases (1 → 14.1), each adding a layer:
+MIMIR-9 is an end-to-end quantitative **research and paper-trading** platform for crypto
+markets. It was built in discrete phases (1 → 14.2), each adding a layer:
 
 | Phase | Layer added |
 |-------|-------------|
@@ -25,16 +26,32 @@ It was built in discrete phases (1 → 14.1), each adding a layer:
 | 13 | Web dashboard (FastAPI + WebSocket + self-hosted charts), paper persistence |
 | 14 | Scale-out & trailing stop: 50% partial close, SL to breakeven, runner |
 | 14.1 | **Whipsaw fix**: locked daily regime + 1h flip cooldown |
+| 14.2 | **Risk hardening**: portfolio limits (concurrency/correlation), vol-conditioned execution, drawdown halts, dead-code removal |
+| 15 | **Market Intelligence & Research layer** (read-only, versioned evidence/context API + dashboard panel; no orders/mutations) |
+| Hardening | Causal macro alignment, shared execution rules, corrected paper/backtest accounting, chronological purged ML split, test suite |
 
-**The final, live strategy** (Phase 11 rules) is deliberately simple:
+**Scope note:** the Phase 11/14.x live and backtest pipeline is the production path. The
+Phase 1–10 HMM, Council, and Oracle components remain in the repository as research/legacy
+libraries, but the active Phase 11 pipeline does **not** use HMM regime labels, Council
+gating, or Oracle gating.
 
-- **ALPHA (1D chart):** Daily close above Daily EMA(20) → `BULL` (long-only hunting ground);
-  below → `BEAR` (short-only). Risk = 1.5 × Daily ATR(14).
-- **EXECUTION (5M chart):** `BULL` + 5M RSI(14) < 35 + price touches/pierces 5M EMA(20) → **LONG**.
-  `BEAR` + 5M RSI(14) > 65 + price touches 5M EMA(20) → **SHORT**.
-- **Exit:** no time stop; hold while the daily regime is intact; SL at entry ∓ 1.5 × Daily ATR.
-- **Phase 14:** when price first reaches entry ± 1.5 × Daily ATR, **50% is banked** and SL moves
-  to breakeven; the remaining 50% runner closes on SL or daily-regime flip.
+**The final, live strategy** (Phase 11 rules + Phase 14.2 conditioning):
+
+- **ALPHA (1D chart):** last **closed** Daily close above Daily EMA(20) → `BULL` (long-only
+  hunting ground); below → `BEAR` (short-only). Risk is sized on Daily ATR(14).
+- **EXECUTION (5M chart):** `BULL` + 5M RSI(14) < 35 + 5M **low** touches/pierces 5M EMA(20)
+  → **LONG**. `BEAR` + 5M RSI(14) > 65 + 5M **high** touches/pierces 5M EMA(20) → **SHORT**.
+- **Vol-conditioned mode (Phase 14.2):** when Daily ATR% is in the top 20% of its rolling
+  20-day distribution (computed on closed daily candles), RSI triggers widen to 30/70 and
+  the stop multiplier widens from 1.5× to 2.0× Daily ATR.
+- **Exit:** no time stop; hold while the daily regime is intact; SL at entry ∓ 1.5× Daily ATR
+  (2.0× in high-vol mode); trail 2× Daily ATR behind the post-entry high/low.
+- **Phase 14:** when price first reaches entry ± the configured stop band, **50% is banked**
+  and SL moves to breakeven; the remaining 50% runner closes on SL or daily-regime flip.
+- **Portfolio limits (Phase 14.2):** max 2 concurrent positions, correlation veto > 0.7
+  (same-direction exposure), −5% daily halt, −15% peak-to-trough max-DD halt.
+- **Shared rules:** the daily regime, high-vol thresholds, and 5M trigger logic live in
+  `strategies/execution_rules.py` and are used by the backtest, web engine, and paper trader.
 
 ---
 
@@ -42,8 +59,10 @@ It was built in discrete phases (1 → 14.1), each adding a layer:
 
 ```
 Mimir-9/
-├── config/settings.py            # Central config (paths, params, fees, paper settings)
+├── config/settings.py            # Central config (paths, params, fees, paper/risk settings)
 ├── requirements.txt
+├── requirements-dev.txt          # + pytest for the test suite
+├── .gitignore                    # data caches, models, logs, runtime SQLite DB
 ├── paper_trader.py               # Phase 12 standalone paper trader (testnet/sim)
 ├── system_report.md              # this file
 ├── data/
@@ -51,14 +70,17 @@ Mimir-9/
 │   └── *_USDT_*.csv              # cached candles (5m/1h/1d)
 ├── features/
 │   ├── indicators.py             # ema, sma, rsi, atr, bollinger, zscore, chandelier, OU
-│   ├── regime.py                 # 2-state Gaussian HMM (causal, standardized)
-│   └── microstructure.py         # 30+ feature matrix, macro/TF alignment, labels
+│   ├── regime.py                 # 2-state Gaussian HMM (legacy/research)
+│   └── microstructure.py         # 30+ feature matrix, causal macro/TF alignment, labels
 ├── strategies/
-│   └── daily_trend_5m_exec.py    # Phase 11 signal generator (alpha/exec split)
+│   ├── execution_rules.py        # Shared daily regime / high-vol / 5M trigger helpers
+│   └── daily_trend_5m_exec.py    # Phase 11 vectorized signal generator (alpha/exec split)
+├── intelligence/
+│   └── market_intelligence.py    # Phase 15 pure read-only intelligence snapshot builder
 ├── council/
-│   └── agents.py                 # MarketState + 20+ agents + Council + accuracy weights
+│   └── agents.py                 # MarketState + 20+ agents + Council + accuracy weights (legacy)
 ├── ml/
-│   └── transformer_model.py      # Oracle Transformer encoder + training/inference
+│   └── transformer_model.py      # Oracle Transformer encoder + training/inference (research)
 ├── backtest/
 │   └── engine.py                 # Walk-forward engine, Trade, metrics, report
 ├── risk/
@@ -68,11 +90,19 @@ Mimir-9/
 ├── tracking/
 │   ├── database.py               # SQLite trades table (backtest outcomes)
 │   ├── accuracy.py               # win rate, PF, SQN, rolling accuracy analytics
-│   └── mimir.db                  # SQLite runtime DB (positions persist here; untracked)
+│   └── mimir.db                  # SQLite runtime DB (tracked trades + paper_* tables; gitignored)
+├── tests/
+│   ├── conftest.py
+│   ├── test_microstructure.py    # macro causality
+│   ├── test_execution_rules.py   # shared rules + vectorized generator parity
+│   ├── test_paper_tracker.py     # accounting, gaps, persistence, halts
+│   ├── test_paper_trader.py      # SIM/testnet failure handling
+│   ├── test_backtest_and_ml.py   # lookahead, entry regime, purged split, dtype
+│   └── test_intelligence.py      # read-only boundaries, evidence, unavailable data, diffs
 ├── web/
 │   ├── main.py                   # FastAPI app + WebSocket + endpoints
 │   ├── core/
-│   │   ├── engine.py             # Phase 14.1 locked daily regime engine (public Binance)
+│   │   ├── engine.py             # Phase 14.1/14.2 locked daily regime engine (public Binance)
 │   │   └── tracker.py            # Phase 14 paper tracker with scale-out, SQLite persistence
 │   ├── templates/index.html
 │   └── static/
@@ -84,11 +114,11 @@ Mimir-9/
 │   ├── test_phase1.py            # Phase 1 proof (regime + features)
 │   ├── run_phase2.py             # raw walk-forward backtest
 │   ├── run_phase3.py             # persist + accuracy analytics
-│   ├── run_phase4.py             # Council + Oracle comparison
-│   ├── run_phase11.py            # Phase 11 gross/net x raw/council gate
-│   └── run_all.py                # master runner (--smoke = import check)
+│   ├── run_phase4.py             # Oracle research + standalone evaluation
+│   ├── run_phase11.py            # Phase 11 gross/net walk-forward (raw signals)
+│   └── run_all.py                # master runner (full = phases 1–4; --smoke = import check)
 ├── models/
-│   └── oracle.pt                 # trained Oracle checkpoint
+│   └── oracle.pt                 # legacy trained Oracle checkpoint (not used by live path)
 ├── archive/
 │   └── terminal_phase12_rich.py  # Phase 12 Rich terminal dashboard (legacy)
 └── dashboard/                    # legacy package (empty; terminal moved to archive)
@@ -115,6 +145,14 @@ Key settings: `TOTAL_CANDLES = 54000` (5m, ~6.3 months), `MACRO_CANDLES = 450` (
 DataFrame of **30+ causal `f_*` features** per 5M candle. Every computation is strictly causal
 (rolling/expanding windows only look back).
 
+**Causal macro alignment:** OHLCV bars are stamped with their **open** time. `_resample_macro()`
+aggregates with `label="left", closed="left"` then shifts the macro index forward by one
+`MACRO_TIMEFRAME` period, so a bucket's final OHLC/EMA/ATR becomes visible only at the time its
+close is actually known. `_shift_macro_down()` forward-fills those completed values onto the 5M
+grid. A 5M bar on day D therefore sees only day D−1's completed daily candle, matching the live
+engine's closed-candle information set (previously it could see day D's final close — a 1-day
+look-ahead).
+
 Groups:
 - **Returns:** `f_ret`, `f_logret`
 - **Momentum:** `f_rsi_14`, `f_mom_7/21/50`
@@ -123,62 +161,82 @@ Groups:
 - **Trend:** `f_ema_8/21/50/100/200`, `f_ema_gap_50_200`, `f_ema_gap_8_21`, `f_price_vs_ema50`, MACD stack
 - **Order-flow proxy:** `f_vol_delta`, `f_cum_vol_delta`, `f_vol_delta_20`, `f_vol_delta_ratio`
 - **Liquidity proxy:** `f_liq_std_20`, `f_liq_std_ratio`, `f_vol_z`, `f_vol_ma`
-- **Multi-timeframe macro (1D → 5M, forward-filled):** `f_macro_ema50/200`, `f_macro_trend`,
-  `f_macro_trend_change`, plus the **Phase 11 daily alpha frame**: `f_macro_ema20`,
-  `f_macro_atr14`, `f_macro_atr_ratio`, `f_daily_regime`, `f_daily_dist_atr`
+- **Multi-timeframe macro (1D → 5M, completed-bucket forward-fill):** `f_macro_ema50/200`,
+  `f_macro_trend`, `f_macro_trend_change`, `f_macro_gap`, plus the **Phase 11 daily alpha frame**:
+  `f_macro_close`, `f_macro_ema20`, `f_macro_atr14`, `f_macro_atr_ratio`, `f_daily_regime`,
+  `f_daily_dist_atr`
 - **Funding/OI (when available):** `f_funding*`, `f_oi*`
-- **HMM:** `f_regime_highvol`, `f_regime_highvol_proba`, `f_dyn_z_thresh`
-- **Label:** `f_fwd_ret` = next-bar return (the ML target; **unshifted**, causal features predict it)
+- **Label:** `f_fwd_ret` = next-bar return (the ML target; features are causal, label is shifted)
+
+**HMM features removed:** `f_regime_highvol`, `f_regime_highvol_proba`, and `f_dyn_z_thresh` were
+removed from the active matrix because they were NaN-degenerate in walk-forward test windows.
+`compute_feature_matrix()` still accepts `hmm` / `hmm_regime` for API compatibility but ignores them.
 
 NaN policy: warm-up NaNs are admitted, then rows that are all-NaN across features are dropped.
-`feature_columns()` returns all `f_*` except the label.
+`feature_columns()` returns all `f_*` except the label. The Phase 11 signal generator adds
+`f_high_vol_mode` and `f_sl_atr_mult` to the frame it receives.
 
 ---
 
-## 5. HMM Regime (`features/regime.py`)
+## 5. HMM Regime (`features/regime.py`) — Legacy/Research
 
 - 2-state **Gaussian HMM** (`hmmlearn`, diag covariance, 500 iters).
 - Observations = realized vol + ATR% over `ATR_PERIOD`; **standardized with an in-sample
   scaler stored on the model** so live inference applies the exact same transform (no look-ahead).
 - State ordering forced at fit: state with higher mean ATR% = `HIGH_VOL`.
 - API: `fit_predict(df)` → DataFrame `{regime, p_highvol, p_lowvol}`;
-  `predict_regime()` / `predict_regime_prob()` for walk-forward test windows (model fit on train only).
+  `predict_regime()` / `predict_regime_prob()` for legacy research windows.
+
+The HMM is no longer used by the active feature matrix, Phase 11 backtest, web engine, or paper
+trader. `backtest/engine.py` no longer refits or predicts HMM labels per fold; the module remains
+for legacy scripts (`test_phase1.py`, `risk/institutional.py` helpers, etc.).
 
 ---
 
-## 6. The Council (`council/agents.py`)
+## 6. The Council (`council/agents.py`) — Legacy/Research
 
 `MarketState` carries the causal feature dict + cross-asset context (BTC 5-bar return, funding).
 
 `Council.decide(ms, side, regime)` runs the agent roster; each agent returns
 `(vote ∈ {-1,0,+1}, confidence, reason)`.
 
-- **Synthesis (Agent 8):** each vote is weighted by `agent_accuracy_in_current_regime * (0.5 + 0.5*conf)`.
-  Weighted consensus ≥ threshold → execute. Accuracy is recorded online per `(agent, regime)`.
-- The Oracle (`7_ML_ORACLE`, Phase 7) is a hard gate: no hypothesis executes without `P(win) ≥ ML_MIN_P`.
+- **Synthesis:** each vote is weighted by `agent_accuracy_in_current_regime * (0.5 + 0.5*conf)`.
+  Accuracy is recorded online per `(agent, regime)` when the Council is actually used.
+- **Active pipeline status:** the Council is **not** used by the active Phase 11 backtest, the
+  web engine, or the standalone paper trader. `WalkForwardBacktest` still accepts `council`,
+  `oracle`, and `ml_min_p` arguments for backwards compatibility but deliberately ignores them.
+  The Oracle is no longer a hard execution gate in the active pipeline; it is a standalone
+  research artifact.
 
-Agent rosters:
+Agent rosters retained in the legacy module:
 - **Default (Phase 4):** `1_LOGIC` (z-statistic), `2_STRATEGY` (EV), `3_FIRST_PRINCPLS` (mean-shift),
   `4_SYSTEMS` (BTC cross-asset), `5_RISK` (drawdown veto), `6_MICROSTRUCTURE` (squeeze), `7_ML_ORACLE`.
 - **Derivatives (Phase 8):** `1_LIQUIDATION`, `6_FUNDING`, `7_TREND` + core.
 - **Breakout (Phase 9):** `1_VOL_EXP`, `2_TREND_ALIGN`, `4_CORR_BO`, `7_TREND`.
 - **Impulse (Phase 10):** `1_LEAD_VOL`, `2_LAG`, `3_LIQUIDITY`, `4_SPREAD` (threshold 0.75).
-- **Execution (Phase 11, used by live):** `1_REGIME` (daily dist ≥ 1 ATR), `2_PULLBACK`
+- **Execution (Phase 11):** `1_REGIME` (daily dist ≥ 1 ATR), `2_PULLBACK`
   (RSI must have crossed 35/65 in last 3 bars), `3_DAILY_VOL` (daily ATR expanding). Threshold `0.65`.
 
 ---
 
-## 7. Oracle Transformer (`ml/transformer_model.py`)
+## 7. Oracle Transformer (`ml/transformer_model.py`) — Research
 
 - Input: `LOOKBACK` (default 10) candle windows of the causal feature matrix.
 - Arch: Linear proj → positional encoding → 2× TransformerEncoder (`d_model=64, nhead=4, d_ff=128,
   dropout=0.4, gelu`) → global average pooling → Dense → sigmoid.
-- Labels: `sign(close[t+h] > close[t])` with `h = 6` bars (1-bar sign is noise on 1H).
-- Split 70/15/15 with **scaler fit on train only**; early stopping (patience 10); checkpoint at
-  `models/oracle.pt` stores state dict, scaler, and feature list.
+- Labels: `sign(close[t+h] > close[t])` with `h = 6` bars.
+- **Chronological purged split:** `split_70_15_15(X, y, purge=...)` splits train/val/test in time
+  order (no shuffling) and drops `purge` samples at each boundary so overlapping lookback windows
+  cannot leak across splits. `train_oracle()` defaults `purge = LOOKBACK - 1`.
+- Scaler fit on **train only**; inputs cast to `float32` for training/eval and for
+  `predict_prob()` (which accepts float64 windows safely). Early stopping (patience 10); checkpoint
+  at `models/oracle.pt` stores state dict, scaler, and feature list.
 - `make_window_dataset()` drops columns <95% observed and skips residual NaN windows (no leakage).
-- Phase 4 uses the Oracle to predict **trade win probability** (simulate the engine's exit logic on
-  signal bars) and feeds it to `Agent7_ML`.
+- `scripts/run_phase4.py` trains on each symbol's first walk-forward TRAIN window and evaluates the
+  Oracle standalone. The Council-gated backtest comparison was removed because the active engine
+  intentionally ignores Council/Oracle gating. `models/oracle.pt` is a stale legacy checkpoint
+  (trained on the pre-cleanup feature set including removed HMM columns) and is not loaded by the
+  live pipeline.
 
 ---
 
@@ -186,18 +244,34 @@ Agent rosters:
 
 `WalkForwardBacktest` is deliberately **brutal**:
 
-- Walk-forward folds: train `20000` 5m candles, test `2000`, step `2000`. HMM refit per train window only.
+- Walk-forward folds: train `20000` 5m candles, test `2000`, step `2000`. Features are computed
+  causally on train+test warm-up and sliced to the test window. No HMM fitting is performed.
 - Every indicator at bar `i` uses data `≤ i`; signals evaluated on bar `i`, filled at bar `i` close
-  with slippage → no look-ahead.
-- **Fees (0.1% taker per side) + slippage on every trade.** Results reported exactly as computed.
+  with slippage. The daily macro columns used by the signal/exit logic are causally aligned (see §4).
+- **Look-ahead fixes:** trailing/chandelier stops test bar `i` using the excursion through bar
+  `i−1`; bar `i`'s high/low update `entry_hh`/`entry_ll` only **after** the exit check. Fixed SL/TP
+  and trailing gaps fill at the bar open (conservative).
+- **Fees (0.1% taker per side) + slippage model on every trade.** Results reported exactly as computed.
 - Correct SPOT accounting with signed units (+long/−short), compounding across folds.
 - Exit modes via `exit_cfg`:
-  - `trail_atr` style (Phase 9/11): initial SL 2× ATR (or 1.5× **Daily** ATR), stop to breakeven after
-    2× ATR in favor, then trail 2× ATR behind HH/LL, and **regime_exit** on daily-regime flip
-    (Phase 11 `atr_col=f_macro_atr14`, `regime_col=f_daily_regime`, `time_stop=None`).
+  - `trail_atr` style (Phase 9/11): initial SL = `sl_atr` × ATR (Phase 11 uses Daily ATR via
+    `atr_col=f_macro_atr14`, with per-bar `sl_atr_col=f_sl_atr_mult` for vol conditioning); stop to
+    breakeven after 2× ATR in favor, then trail 2× ATR behind prior HH/LL, and **regime_exit** on
+    daily-regime flip (`regime_col=f_daily_regime`, `time_stop=None`).
   - fixed SL/TP (`sl_atr`/`tp_atr`) or default chandelier (22, 3.0) bounded by initial risk stop.
-- Optional Council gate: weighted consensus ≥ threshold + Oracle `P(win) ≥ 0.55` before execution;
-  agent directional accuracy is updated online after each closed trade.
+- **Vol-conditioned parity:** `strategies/daily_trend_5m_exec.generate_signals()` computes daily
+  ATR% rolling quantiles on one observation per UTC day (native daily series, matching live
+  `high_vol_thresholds`), expands flags back to 5M, adds `f_high_vol_mode` / `f_sl_atr_mult`, and
+  applies shared 5M touch-trigger semantics (`low <= EMA20` long / `high >= EMA20` short).
+- **Portfolio constraints (Phase 14.2):** a first simulation pass produces candidate trades; a
+  constraint pass rejects entries that exceed `MAX_CONCURRENT_POSITIONS` or that have rolling
+  `CORR_RETURN_WINDOW` log-return correlation above `CORRELATION_VETO_THRESHOLD` with an open
+  same-direction position; a second constrained simulation produces final trades/equity.
+- **Drawdown circuit breaker:** if the causal fold equity curve breaches `MAX_DD_HALT_PCT`
+  (default −15%), the walk-forward halts and reports `halt_cause`.
+- Trade metadata: `entry_regime` is `BULL` / `BEAR` from `f_daily_regime`; `council_score` and
+  `ml_prob` remain `NULL` and `council_votes_json` is `[]` in active runs. Legacy `council`,
+  `oracle`, and `ml_min_p` constructor arguments are accepted but ignored.
 - `metrics()`: final equity, return %, max drawdown, profit factor, win rate, expectancy in R, SQN,
   avg hold, long/short counts.
 
@@ -206,8 +280,9 @@ Agent rosters:
 ## 9. Risk Infrastructure (`risk/institutional.py`)
 
 - `optimal_f()` — Ralph Vince Optimal F (grid search over R-multiples), halved for tail safety, capped at 0.5.
-- `dynamic_stop()` — ATR × 2.0, widened ×1.6 in `HIGH_VOL` regime.
-- `RiskManager` — rolling 50-period correlation veto (> 0.7 rejects), −3% daily halt, −12% max-DD shutdown.
+- `dynamic_stop()` — ATR × 2.0, widened ×1.6 in `HIGH_VOL` regime (legacy HMM helper).
+- `RiskManager` — rolling 50-period correlation veto (> 0.7 rejects), −3% daily halt, −12% max-DD
+  shutdown (standalone risk module; active paper/web risk uses the Phase 14.2 settings in §14).
 - `slippage()` — 0.05% base + (order size / 1-min volume) × 0.1%, capped at 1%.
 
 ---
@@ -224,12 +299,12 @@ Agent rosters:
 ## 11. Tracking (`tracking/`)
 
 - `database.py`: `trades` table persists every backtest trade with its full feature snapshot,
-  signal id, council votes/score, ML prob and outcome.
+  signal id, council/ML fields (NULL in active Phase 11 runs) and outcome.
 - `accuracy.py`: directional accuracy (realized P&L sign), rolling accuracy (50/100), profit factor,
-  SQN, and **unanimous vs split council** accuracy.
-- `mimir.db`: single SQLite runtime DB. `tracking/database.py` writes backtest trades; `web/core/tracker.py`
-  writes live **paper positions** to a separate `paper_positions` table. The DB is **untracked** by git
-  (runtime state only).
+  SQN, and unanimous-vs-split council accuracy (legacy fields).
+- `mimir.db`: single SQLite runtime DB (gitignored). `tracking/database.py` writes backtest trades
+  to `trades`; `web/core/tracker.py` uses dedicated `paper_positions`, `paper_trades`, and
+  `paper_meta` tables (existing backtest schema untouched).
 
 ---
 
@@ -237,12 +312,22 @@ Agent rosters:
 
 Standalone loop replicating the Phase 11 strategy against Binance:
 
-- Every **4 hours**: 1D candles → Daily EMA(20)/ATR(14) → per-alt regime.
-- Every **5 seconds**: 5M candles → RSI(14)/EMA(20) → trigger check → open market position.
-- 10 USDT notional; SL = entry ∓ 1.5 × Daily ATR; exit on stop or regime flip.
-- **Modes:** `TESTNET` (BINANCE_TESTNET_API_KEY/SECRET env vars → real testnet futures orders via ccxt,
-  STOP_MARKET reduce-only orders) or `SIM` (no keys → local fills).
-- Circuit breaker: halt the session when paper daily P&L < −$50.
+- Every **4 hours**: 1D candles → closed Daily EMA(20)/ATR(14) → per-alt regime + high-vol
+  thresholds (`strategies/execution_rules.py`).
+- Every **5 seconds**: 5M candles → RSI(14)/EMA(20) → shared touch trigger check → open market
+  position. `_sl_mult` (1.5× or 2.0× Daily ATR) is applied in `_open`.
+- 10 USDT notional; SL = entry ∓ `sl_mult` × Daily ATR; exit on stop (wick + conservative gap fill
+  at bar open) or regime flip.
+- **Modes:** `TESTNET` (BINANCE_TESTNET_API_KEY/SECRET env vars → real testnet futures orders via
+  ccxt, STOP_MARKET reduce-only orders) or `SIM` (no keys → local fills with adverse entry/exit
+  slippage `PAPER_SLIPPAGE_RATE` and both-side `FEE_RATE`).
+- **Failure handling:** an entry failure is not tracked; a failed SL placement attempts an
+  emergency reduce-only market close and rolls back the entry, or tracks the naked position if the
+  emergency close also fails. A failed close keeps the position tracked and leaves the SL intact
+  (close order is placed before canceling the SL).
+- Circuit breaker: at paper daily P&L ≤ −$50, flatten open positions and block new entries; a daily
+  halt resets on the next UTC day. Positions are still checked for regime flip/SL exits even while
+  halted by the daily breaker.
 - Terminal UI moved to `archive/terminal_phase12_rich.py` (`python -m archive.terminal_phase12_rich`).
 
 > The live dashboard uses `web/core/*` (no council), which is the Phase 11 strategy ported to
@@ -250,69 +335,124 @@ Standalone loop replicating the Phase 11 strategy against Binance:
 
 ---
 
-## 13. Web Dashboard (`web/`, Phases 13–14.1)
+## 13. Web Dashboard (`web/`, Phases 13–14.2)
 
 Run:
 ```
 uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-### 13.1 Engine (`web/core/engine.py`) — Phase 14.1 locked daily regime
+### 13.1 Engine (`web/core/engine.py`) — Phase 14.1/14.2 locked daily regime
 
 - `fetch_klines()` hits `https://api.binance.com/api/v3/klines` — **zero API keys**.
-- `_refresh_daily()` computes the regime from the last **20 CLOSED 1D candles only**
-  (`daily.iloc[:-1]`, the forming "ghost" candle is excluded) — a live 5-second wiggle can never flip
-  BULL/BEAR back and forth.
-- The regime is **locked**: recomputed at most once per hour (`DAILY_REFRESH_SECONDS = 3600`), held in
-  `current_regimes`.
-- `_refresh_5m()` recomputes RSI/EMA/signal every tick using the **locked** regime (exact Phase 11 logic).
-- State per symbol: `{regime, daily_close, daily_ema20, daily_atr14, daily_dist_atr, close, rsi_5m,
-  ema20_5m, ema_dist_pct, signal, signal_reason, updated}`.
+- `_refresh_daily()` computes the regime from CLOSED 1D candles only (`daily.iloc[:-1]`), raising on
+  insufficient history or invalid ATR. It adds high-vol mode via shared `high_vol_thresholds()` on
+  closed daily ATR% and stores `sl_atr_mult` / `exec_rsi_long` / `exec_rsi_short`.
+- The regime is **locked**: recomputed at most once per hour (`DAILY_REFRESH_SECONDS =
+  getattr(cfg, "REGIME_LOCK_SECONDS", 3600)`), held in `current_regimes`.
+- `_refresh_5m()` uses shared `features.indicators` + `execution_rules.execution_signal()` with the
+  locked regime and per-symbol thresholds. `refresh()` isolates daily vs 5M failures so a daily
+  outage keeps the last good locked regime while 5M state still updates.
+- State per symbol: `{symbol, regime, daily_close, daily_ema20, daily_atr14, daily_dist_atr,
+  high_vol, sl_atr_mult, exec_rsi_long, exec_rsi_short, close, open, high, low, rsi_5m, ema20_5m,
+  ema_dist_pct, signal, signal_reason, updated}`.
 
 ### 13.2 Tracker (`web/core/tracker.py`) — Phase 14 scale-out & trailing stop
 
-- One position per symbol, 10 USDT notional, SL = entry ∓ 1.5 × Daily ATR, first **target** = entry ±
-  1.5 × Daily ATR.
-- **Scale-out:** when the target is hit, 50% is banked (`_partial_close` → `partial_pnl`), remaining
-  leg tracked by `remaining_qty/remaining_size`, SL moved to **breakeven**. The runner can no longer lose.
-- Runner exits on SL (breakeven, if partially closed) or **REGIME FLIP**; on flip the symbol enters a
-  **1-hour hard cooldown** (`REGIME_FLIP_COOLDOWN = 3600`), persisted so a restart can't re-enter early.
-- **Persistence:** `paper_positions` table in `tracking/mimir.db`; open/partial positions reload on
-  startup; schema migrations add Phase-14 columns to old tables and backfill missing targets.
+- One position per symbol, 10 USDT notional; entry filled with adverse slippage. SL/target band =
+  `sl_mult` × Daily ATR (1.5× base / 2.0× high-vol, passed from the engine).
+- **Accounting mirrors the backtest assumptions:** `settings.FEE_RATE` charged on BOTH entry and
+  exit legs, plus `PAPER_SLIPPAGE_RATE` adverse slippage on entry and exit fills.
+- **Bar-based stops/targets:** `manage()` uses 5M `open/high/low/close` from engine state. Stop is
+  checked FIRST (conservative if a single bar touches both stop and target); gaps fill at the bar
+  open rather than the stop price; then first target banks 50% and moves SL to **breakeven**
+  (`remaining_qty/remaining_size`, `partial_pnl`); then regime flip closes the runner.
+- **Entry vetoes:** halted session, symbol already open, 1-hour regime-flip cooldown (restored
+  from persisted history on restart), `MAX_CONCURRENT_POSITIONS`, and correlation veto using live
+  rolling 5M log-returns (fail-closed on fetch/correlation errors).
+- **Persistence:** `paper_positions` (open/partial/closed state), `paper_trades` (closed and
+  partial leg history), and `paper_meta` (peak equity, UTC day/day-start equity, halt flags/reason).
+  On startup the tracker reloads open/partial positions, closed trade history, realized P&L, peak
+  equity, halt state, and cooldowns; legacy rows are seeded/migrated (dedicated columns/tables so
+  the existing backtest schema is untouched). Uses `RLock` and `check_same_thread=False`.
+- **Halts:** daily P&L is scoped to the UTC day (day-start equity persisted). Circuit breakers
+  (Phase 14.2): ≤ −$50 daily USD, ≤ −5% daily, ≤ −15% peak-to-trough drawdown. Halted sessions
+  still manage/flatten open positions; daily halts reset next UTC day, max-DD halts persist.
 - `manage(state)` → `(closures, partials)`. `metrics()` counts a full trade once using `total_pnl`
-  (partial + runner legs). Circuit breaker at −$50 daily.
+  (partial + runner legs); realized P&L and history now survive restarts.
 
 ### 13.3 HTTP / WebSocket API (`web/main.py`)
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
 | `/` | GET | Dashboard HTML |
-| `/api/state` | GET | Latest full state (state, positions, metrics, signals) |
+| `/api/state` | GET | Latest full state (state, positions, metrics, signals, intelligence) |
+| `/api/intelligence` | GET | Read-only Phase 15 intelligence snapshot (all symbols + portfolio/attribution/data-quality) |
+| `/api/intelligence/{symbol}` | GET | Read-only Phase 15 intelligence card for `SOL`/`SOLUSDT` etc. |
 | `/api/klines/{symbol}` | GET | 300× 5M candles + EMA, volume, BB upper/lower, RSI, z-score |
 | `/api/partial/{symbol}` | POST | Manual **50%** bank at live price (mirrors auto target logic) |
 | `/api/close/{symbol}` | POST | Manual full close of remaining position |
 | `/ws` | WS | Pushes state every 5 s to browsers |
 
-- Background loop (`lifespan` task) runs `_run_tick()` every 5 s: refresh engine → open on fresh
-  signals → `manage()` → log closures/partials → broadcast.
-- **Known behavior:** `TRADE_SIGNALS`, realized P&L and trade metrics are in-memory and reset on restart;
-  **open positions persist** in SQLite.
-- `/api/klines` carefully **skips NaN warm-up bars** (`to_series`) so Starlette JSON serialization
-  never 500s on NaN.
+- Background loop (`lifespan` task) runs `_run_tick()` every 5 s: refresh engine (in a worker
+  thread) → paper cycle (open on fresh signals, `manage()`, metrics, active positions; also in a
+  worker thread) → log closures/partials → concurrent WebSocket broadcast via `asyncio.gather`.
+- The first background tick is guarded like subsequent ticks so a startup outage cannot kill the
+  task; entry logs use the actual slipped fill price `pos['entry']`.
+- `/api/klines/{symbol}` validates the symbol against the supported set (404 unknown) and returns
+  502 on market-data failure; it carefully skips NaN warm-up bars (`to_series`) so JSON
+  serialization never 500s on NaN.
+- Runtime trade history/metrics now come from persisted `paper_trades`/`paper_meta` (realized P&L,
+  win rate, peak equity, halts survive restart). The in-memory `TRADE_SIGNALS` log resets on restart.
 
 ### 13.4 Frontend (`web/static/`)
 
 - `index.html`: top bar (brand, status badge, clock), left chart pane, right panels (REGIME,
-  5M SCANNER, ACTIVE POSITIONS, SIGNAL LOG), sticky footer metrics + circuit-breaker banner.
-- `dashboard.js`: self-hosted **lightweight-charts v5** multi-pane chart — candles + EMA + BB + volume
+  5M SCANNER, MARKET INTELLIGENCE, ACTIVE POSITIONS, SIGNAL LOG), sticky footer metrics +
+  circuit-breaker banner.
+- `dashboard.js`: renders the read-only intelligence panel (trigger state, regime, high-vol,
+  data-quality/stale tags, evidence tooltips, change count); self-hosted **lightweight-charts v5**
+  multi-pane chart — candles + EMA + BB + volume
   in the main pane, RSI pane with 35/65 lines, z-score pane with ±2 lines; pair switcher (SOL/XRP/ADA/XLM);
-  WebSocket reconnection; **flash** on new signals; per-row **50%** (bank half) and **CLOSE** buttons.
+  WebSocket reconnection; **flash** on a new newest-signal text (works after the 50-item log cap);
+  volume mapped by timestamp so NaN-skipped series stay aligned; chart auto-refreshes every 30 s
+  without resetting zoom/pan (fit only on initial load/pair switch); per-row **50%** (bank half) and
+  **CLOSE** buttons.
 - `style.css`: dark Bloomberg theme; `.pos-wrap` horizontal scroll so the wide positions table
   (Entry/Price/SL/TP/Size/PnL + two action columns) never overflows the 30% sidebar.
 
 ---
 
-## 14. Key Parameters (`config/settings.py`)
+## 14. Market Intelligence & Research Layer (`intelligence/`, Phase 15)
+
+`intelligence/market_intelligence.py` is a **pure read-only** snapshot builder. It consumes
+existing read models (engine state, paper metrics, active positions) and returns deterministic,
+versioned JSON; it never places orders, never mutates strategy/risk/Council/Oracle/HMM settings,
+never writes to SQLite, and never modifies its inputs.
+
+- **Schema:** `schema_version = "mimir.intelligence.v1"`, `mode = "read_only"`, `as_of` UTC ISO,
+  `informational_only = true`, explicit `disclaimer`.
+- **Per-symbol card:** regime, high-vol mode, thresholds (`rsi_long`, `rsi_short`, `sl_atr_mult`),
+  numbers (`daily_atr_pct`, distances, RSI/EMA), transparent boolean `checks`, descriptive
+  `trigger` re-evaluated with the shared `execution_signal()` rule (`action = "none"`), and
+  deterministic evidence codes/text. No opaque composite score or buy/sell recommendation.
+- **Data quality/missing inputs:** core fields missing from engine state are listed in
+  `missing_core_fields` with status `ok` / `partial` / `unavailable`; research inputs
+  (`funding_rate`, `open_interest`, `orderbook_imbalance`, `onchain_flows`, `news_events`,
+  `liquidations`) are explicitly `unavailable`/`null` unless supplied. Staleness is reported from
+  `updated` with `STALE_AFTER_SECONDS = 90`.
+- **Portfolio/research attribution:** copies existing paper metrics/position symbols without
+  mutation; Council and Oracle attribution are explicitly `unavailable` because active Phase 11
+  trades store `council_score`/`ml_prob` as NULL.
+- **What changed:** `compute_changes(previous, current)` compares regime, high-vol mode, and
+  trigger state between snapshots (in-memory diff, no persistence).
+- **Web integration:** `_run_tick` builds the snapshot and includes it in `/api/state`/WebSocket;
+  `/api/intelligence` and `/api/intelligence/{symbol}` return the latest snapshot with no trading
+  side effects. The dashboard shows a compact read-only panel.
+
+---
+
+## 15. Key Parameters (`config/settings.py`)
 
 | Group | Values |
 |-------|--------|
@@ -320,30 +460,33 @@ uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 | Timeframes | primary `5m`, macro `1d` |
 | Indicators | BB(20, 2), ATR(10), RSI(14), EMA set [8,21,50,100,200], macro EMA 50/200 |
 | Phase 11 | `DAILY_EMA=20`, `DAILY_ATR_PERIOD=14`, `EXEC_RSI_LONG=35`, `EXEC_RSI_SHORT=65`, `EXEC_EMA=20`, `EXEC_SL_DAILY_ATR=1.5`, `EXEC_TRAIL_DAILY_ATR=2.0`, `EXEC_CONSENSUS=0.65` |
-| Oracle | `LOOKBACK=10`, horizon 6, `d_model=64`, `nhead=4`, `d_ff=128`, `drop=0.4`, 2 layers, 200 epochs, patience 10 |
+| Phase 14.2 vol-conditioned | `ATR_HIGHVOL_LOOKBACK=20`, `ATR_HIGHVOL_QUANTILE=0.80`, `ATR_HIGHVOL_WINDOW_5M=5760` (legacy grid constant), `EXEC_RSI_LONG_HIGHVOL=30`, `EXEC_RSI_SHORT_HIGHVOL=70`, `EXEC_SL_DAILY_ATR_HIGHVOL=2.0` |
+| Portfolio / halts | `MAX_CONCURRENT_POSITIONS=2`, `CORRELATION_VETO_THRESHOLD=0.7`, `CORR_RETURN_WINDOW=20`, `DAILY_HALT_PCT=-0.05`, `MAX_DD_HALT_PCT=-0.15` |
+| Oracle (research) | `LOOKBACK=10`, horizon 6, `d_model=64`, `nhead=4`, `d_ff=128`, `drop=0.4`, 2 layers, 200 epochs, patience 10, chronological purged split |
 | Walk-forward | train 20000, test 2000, step 2000 |
-| Risk | slippage base 0.05%, correlation 0.7, daily halt −3%, max DD −12% |
-| Fees | `FEE_RATE=0.001` (0.1% taker) |
+| Risk (legacy module) | slippage base 0.05%, correlation 0.7, daily halt −3%, max DD −12% |
+| Fees/costs | `FEE_RATE=0.001` (0.1% taker/side), `BASE_SLIPPAGE=0.0005`, `PAPER_SLIPPAGE_RATE=0.0005` |
 | Paper (Phase 12) | `PAPER_POSITION_USD=10`, start $10k, scan 5 s, daily regime 4 h, breaker −$50 |
-| Phase 14/14.1 | `SL_DAILY_ATR=1.5`, `REGIME_FLIP_COOLDOWN=3600`, `DAILY_REFRESH_SECONDS=3600` |
+| Phase 14/14.1 | `PAPER_SL_DAILY_ATR=1.5`, `REGIME_FLIP_COOLDOWN=3600` (tracker), `REGIME_LOCK_SECONDS=3600`, `DAILY_REFRESH_SECONDS=14400` |
 
 ---
 
-## 15. How to Run
+## 16. How to Run
 
 ```bash
 # install
 pip install -r requirements.txt
+pip install -r requirements-dev.txt   # for pytest
 
 # import / smoke check (fast)
 python scripts/run_all.py --smoke
 
-# full pipeline (data + features + HMM + backtest + tracking + council, ~6-8 min cached)
+# full pipeline (data + features + HMM + backtest + tracking + oracle research, ~6-8 min cached)
 python scripts/run_all.py
 
-# Phase 11 gate: GROSS vs NET × raw vs execution_council
+# Phase 11 gate: GROSS vs NET walk-forward (raw Phase 11 signals + Phase 14.2 constraints)
 python scripts/run_phase11.py
-python scripts/run_phase11.py --smoke
+python scripts/run_phase11.py --smoke   # single short fold via constructor args
 
 # refresh data for SOL/XRP/ADA/XLM
 python scripts/fetch_phase11.py
@@ -354,29 +497,48 @@ python paper_trader.py --once
 
 # live web dashboard
 uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
+
+# tests (offline, temporary SQLite DBs, no network)
+python -m pytest -q -W ignore
 ```
 
 ---
 
-## 16. Git History
+## 17. Git History
 
 ```
-51a3114  Phase 13
-d6cc839  Phase 13.3-13.8: self-hosted charts, paper persistence, indicator stack
+6b6f1f0  Phase 14.2: Risk hardening - dead code removal, portfolio constraints, vol-conditioned execution
 969d522  Critical Whipsaw Fix  (Phase 14 scale-out + Phase 14.1 locked regime/cooldown)
+d6cc839  Phase 13.3-13.8: self-hosted charts, paper persistence, indicator stack
+51a3114  Phase 13: Web Dashboard - FastAPI + TradingView, chart fix, live positions & P&L
+9922219  Phase 12: Live Paper Deployment
+6f5d2d6  Phase 11: Institutional Execution Model - daily alpha + 5M pullback execution
 ```
 
-`tracking/mimir.db` is intentionally untracked (runtime state).
+`tracking/mimir.db` (and its journal/WAL/SHM files), data caches, models, and logs are runtime
+artifacts ignored by git.
 
 ---
 
-## 17. Known Behaviors & Notes
+## 18. Known Behaviors & Notes
 
-- Open positions survive server restarts (SQLite). Realized P&L / trade count / win rate / signal log
-  are in-memory and reset on restart.
-- There is **no take-profit** beyond the Phase 14 50% bank; the runner rides until breakeven SL or regime flip.
-- On a gap past the SL, the fill uses the SL price (`pos["sl"]`) for P&L accounting.
-- The live engine/tracker run on public spot data; paper only — no real orders are ever placed without
-  Binance testnet keys.
-- Phase 12's `paper_trader.py` and the Phase 13+ web tracker are independent implementations of the same
-  strategy; the web stack is the current deployment.
+- Open positions, closed/partial trade history, realized P&L, metrics, peak equity, and halt flags
+  survive server restarts via SQLite (`paper_positions`, `paper_trades`, `paper_meta`). Only the
+  in-memory `TRADE_SIGNALS` display log resets on restart.
+- There is **no take-profit** beyond the Phase 14 50% bank; the runner rides until breakeven SL or
+  regime flip. On a bar touching both stop and target, the stop is assumed first (conservative).
+- On a gap past the SL, fills use the bar open (conservative), not the stop price; entry/exit
+  slippage and both-side taker fees are applied in paper accounting and backtests.
+- The active backtest does not use HMM, Council, or Oracle gating; those layers remain legacy
+  research code. `models/oracle.pt` is stale and unused by the live path.
+- The live engine/tracker run on public spot data; paper only — no real orders are ever placed
+  without Binance testnet keys.
+- `paper_trader.py` and the web tracker share `strategies/execution_rules.py` and 1.5×/2.0× Daily
+  ATR risk thresholds, but remain separate execution implementations (standalone TESTNET/SIM vs
+  public-data web dashboard with persistence and portfolio constraints). The web stack is the
+  current deployment.
+- Phase 15 intelligence is deliberately read-only and informational: missing research inputs are
+  reported as unavailable rather than filled with placeholder numbers, and trigger labels describe
+  objective market conditions only — the layer never places or recommends trades.
+- Tests use temporary SQLite databases and avoid network calls; cached data under `data/` may be
+  stale, so offline validation should read cached CSVs directly rather than invoking a fetch.

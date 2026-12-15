@@ -27,6 +27,7 @@ MODULES = [
     "risk.institutional",
     "web.core.engine",
     "web.core.tracker",
+    "intelligence.market_intelligence",
     "web.main",
     "paper_trader",
 ]

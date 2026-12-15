@@ -20,15 +20,28 @@ MACRO_EMA_SLOW = settings.MACRO_EMA_SLOW
 
 
 def _resample_macro(df):
-    """Resample raw primary data up to MACRO_TIMEFRAME in a strictly causal way."""
-    return df.resample(settings.MACRO_TIMEFRAME, label="right", closed="right").agg({
+    """Resample raw primary data up to MACRO_TIMEFRAME in a strictly causal way.
+
+    OHLCV bars from Binance/ccxt are stamped with their OPEN time.  Aggregating
+    into a macro bucket with ``label="left", closed="left"`` keeps that stamp,
+    then shifting the index forward by one macro period moves it to the time the
+    bucket's close is actually known.  Without this shift a 5M bar inside day D
+    would see day D's final close (a one-day look-ahead).
+    """
+    out = df.resample(settings.MACRO_TIMEFRAME, label="left", closed="left").agg({
         "open": "first", "high": "max", "low": "min",
         "close": "last", "volume": "sum",
     }).dropna()
+    out.index = out.index + pd.tseries.frequencies.to_offset(settings.MACRO_TIMEFRAME)
+    return out
 
 
 def _shift_macro_down(macro_series, index_primary):
-    """Map macro values down to the primary grid via forward-fill (causal, only past macro known)."""
+    """Map completed macro values down to the primary grid via forward-fill.
+
+    ``macro_series`` is already stamped at the time its bucket CLOSED, so a
+    primary bar at time t only ever sees macro data that was known at t.
+    """
     return macro_series.reindex(index_primary, method="ffill")
 
 
@@ -108,7 +121,7 @@ def compute_feature_matrix(primary_df, macro_df,
         me200 = ema(macro_close, MACRO_EMA_SLOW)
         macro_trend = (me50 > me200).astype(float)
         macro_gap = (me50 / me200 - 1.0)
-        # map completed macro values down to primary grid (forward fill -> causal)
+        # map completed macro values (stamped at bucket close) down to the primary grid
         df["f_macro_ema50"] = _shift_macro_down(me50, df.index)
         df["f_macro_ema200"] = _shift_macro_down(me200, df.index)
         df["f_macro_trend"] = _shift_macro_down(macro_trend, df.index)

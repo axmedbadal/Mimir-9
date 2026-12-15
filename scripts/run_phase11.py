@@ -69,13 +69,13 @@ def _report(name, result):
 
 def _run(fee_rate, label, smoke=False):
     console.print(f"[dim]running: {label} (fee={fee_rate})...[/]")
-    bt = WalkForwardBacktest(symbols=settings.SYMBOLS, data_cache=True,
-                             fee_rate=fee_rate, exit_cfg=EXIT_CFG)
+    kwargs = dict(symbols=settings.SYMBOLS, data_cache=True,
+                  fee_rate=fee_rate, exit_cfg=EXIT_CFG)
     if smoke:
-        # shrink the walk-forward windows so a sanity run is quick (~1 fold)
-        settings.WALK_TRAIN_CANDLES = 2000
-        settings.WALK_TEST_CANDLES = 500
-        settings.WALK_STEP_CANDLES = 10000
+        # single short fold: train 2000 bars, test 500 bars, step > dataset so
+        # exactly one fold is produced (constructor args, not settings mutation)
+        kwargs.update(train_candles=2000, test_candles=500, step_candles=100000)
+    bt = WalkForwardBacktest(**kwargs)
     res = bt.run(progress=lambda msg: console.print(f"[dim]{msg}[/]"))
     _report(label, res)
     return res

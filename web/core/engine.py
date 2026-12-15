@@ -15,69 +15,46 @@ and forth (the "ghost candle" whipsaw bug).
 No API keys required - all data comes from https://api.binance.com/api/v3/klines
 """
 
+import os
+import sys
 import time
 
 import numpy as np
 import pandas as pd
 import requests
 
-try:
-    from config import settings as cfg
-except Exception:
-    cfg = None
+# Allow running/importing this module from any working directory.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from config import settings as cfg
+from features.indicators import ema, rsi, atr, true_range  # re-exported for callers
+from strategies.execution_rules import (
+    BULL, BEAR, execution_signal, high_vol_thresholds,
+)
 
 BINANCE_BASE = "https://api.binance.com/api/v3/klines"
 SYMBOLS = ["SOL", "XRP", "ADA", "XLM"]
 BINANCE_SYMBOLS = {s: f"{s}USDT" for s in SYMBOLS}
 
-DAILY_EMA_PERIOD = 20
-DAILY_ATR_PERIOD = 14
-RSI_PERIOD = 14
-EXEC_EMA = 20
-EXEC_RSI_LONG = 35
-EXEC_RSI_SHORT = 65
-SL_DAILY_ATR = 1.5
+# Single source of truth is config.settings; these names are kept for callers
+# that imported them from this module in earlier phases.
+DAILY_EMA_PERIOD = cfg.DAILY_EMA
+DAILY_ATR_PERIOD = cfg.DAILY_ATR_PERIOD
+RSI_PERIOD = cfg.RSI_PERIOD
+EXEC_EMA = cfg.EXEC_EMA
+EXEC_RSI_LONG = cfg.EXEC_RSI_LONG
+EXEC_RSI_SHORT = cfg.EXEC_RSI_SHORT
+SL_DAILY_ATR = cfg.EXEC_SL_DAILY_ATR
 
 # volatility-conditioned execution thresholds (Phase 14.2)
-ATR_HIGHVOL_LOOKBACK = getattr(cfg, "ATR_HIGHVOL_LOOKBACK", 20) if cfg else 20
-ATR_HIGHVOL_QUANTILE = getattr(cfg, "ATR_HIGHVOL_QUANTILE", 0.80) if cfg else 0.80
-EXEC_RSI_LONG_HIGHVOL = getattr(cfg, "EXEC_RSI_LONG_HIGHVOL", 30) if cfg else 30
-EXEC_RSI_SHORT_HIGHVOL = getattr(cfg, "EXEC_RSI_SHORT_HIGHVOL", 70) if cfg else 70
-SL_DAILY_ATR_HIGHVOL = getattr(cfg, "EXEC_SL_DAILY_ATR_HIGHVOL", 2.0) if cfg else 2.0
+ATR_HIGHVOL_LOOKBACK = getattr(cfg, "ATR_HIGHVOL_LOOKBACK", 20)
+ATR_HIGHVOL_QUANTILE = getattr(cfg, "ATR_HIGHVOL_QUANTILE", 0.80)
+EXEC_RSI_LONG_HIGHVOL = getattr(cfg, "EXEC_RSI_LONG_HIGHVOL", 30)
+EXEC_RSI_SHORT_HIGHVOL = getattr(cfg, "EXEC_RSI_SHORT_HIGHVOL", 70)
+SL_DAILY_ATR_HIGHVOL = getattr(cfg, "EXEC_SL_DAILY_ATR_HIGHVOL", 2.0)
 
-DAILY_REFRESH_SECONDS = 3600   # locked daily regime recompute cadence (1 hour)
-
-BULL = "BULL"
-BEAR = "BEAR"
-
-
-def ema(series, span):
-    return series.ewm(span=span, adjust=False).mean()
-
-
-def rsi(series, period=14):
-    delta = series.diff()
-    gain = delta.clip(lower=0.0)
-    loss = -delta.clip(upper=0.0)
-    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0.0, np.nan)
-    rsi_ = 100.0 - (100.0 / (1.0 + rs))
-    return rsi_.fillna(50.0)
-
-
-def true_range(df):
-    prev_close = df["close"].shift(1)
-    tr = pd.concat([
-        df["high"] - df["low"],
-        (df["high"] - prev_close).abs(),
-        (df["low"] - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    return tr
-
-
-def atr(df, period=14):
-    return true_range(df).ewm(alpha=1.0 / period, adjust=False).mean()
+# The locked daily regime is recomputed at most once per hour (Phase 14.1).
+DAILY_REFRESH_SECONDS = getattr(cfg, "REGIME_LOCK_SECONDS", 3600)
 
 
 def fetch_klines(symbol, interval, limit):
@@ -122,6 +99,9 @@ class MarketEngine:
             "exec_rsi_long": EXEC_RSI_LONG,
             "exec_rsi_short": EXEC_RSI_SHORT,
             "close": None,
+            "open": None,
+            "high": None,
+            "low": None,
             "rsi_5m": None,
             "ema20_5m": None,
             "ema_dist_pct": None,     # (close / ema20 - 1) * 100
@@ -132,17 +112,25 @@ class MarketEngine:
 
     def refresh(self):
         """Fetch 5M klines every tick; recompute the locked daily regime
-        from CLOSED 1D candles at most once per hour."""
+        from CLOSED 1D candles at most once per hour.
+
+        A daily-refresh failure keeps the last good locked regime (if any) and
+        does not prevent the 5M scan from refreshing.
+        """
         now = time.time()
         for sym in self.symbols:
-            try:
-                if now - self._last_daily_fetch[sym] >= DAILY_REFRESH_SECONDS:
+            if now - self._last_daily_fetch[sym] >= DAILY_REFRESH_SECONDS:
+                try:
                     self._refresh_daily(sym)
                     self._last_daily_fetch[sym] = now
+                except Exception as e:
+                    self.state[sym]["updated"] = time.time()
+                    print(f"[engine] daily refresh failed {sym}: {type(e).__name__} {str(e)[:120]}")
+            try:
                 self._refresh_5m(sym)
             except Exception as e:
                 self.state[sym]["updated"] = time.time()
-                print(f"[engine] refresh failed {sym}: {type(e).__name__} {str(e)[:120]}")
+                print(f"[engine] 5m refresh failed {sym}: {type(e).__name__} {str(e)[:120]}")
 
     def _refresh_daily(self, sym):
         """Compute the regime from the last 20 CLOSED 1D candles only.
@@ -154,10 +142,12 @@ class MarketEngine:
         daily = fetch_klines(bsym, "1d", 50)
         closed = daily.iloc[:-1]                # drop the unclosed forming candle
         if len(closed) < DAILY_EMA_PERIOD:
-            return
+            raise RuntimeError("not enough closed daily candles")
         close_d = closed["close"]
         ema20_d = ema(close_d, DAILY_EMA_PERIOD).iloc[-1]
         atr14_d = atr(closed, DAILY_ATR_PERIOD).iloc[-1]
+        if not np.isfinite(atr14_d) or atr14_d <= 0:
+            raise RuntimeError("invalid Daily ATR")
         last_d = close_d.iloc[-1]               # last CLOSED daily close
         regime = BULL if last_d > ema20_d else BEAR
         dist_atr = (last_d - ema20_d) / atr14_d if atr14_d and np.isfinite(atr14_d) else 0.0
@@ -165,13 +155,15 @@ class MarketEngine:
         # ---- vol-conditioned mode (Phase 14.2, causal) ----
         # daily ATR% vs the rolling 20-day 80th percentile of CLOSED candles only.
         atr_pct = (atr(closed, DAILY_ATR_PERIOD) / close_d.replace(0, np.nan)).dropna()
-        hist = atr_pct.rolling(ATR_HIGHVOL_LOOKBACK, min_periods=ATR_HIGHVOL_LOOKBACK).quantile(
-            ATR_HIGHVOL_QUANTILE)
-        high_vol = bool(len(hist) and np.isfinite(hist.iloc[-1]) and
-                        atr_pct.iloc[-1] >= hist.iloc[-1])
-        sl_atr_mult = SL_DAILY_ATR_HIGHVOL if high_vol else SL_DAILY_ATR
-        exec_rsi_long = EXEC_RSI_LONG_HIGHVOL if high_vol else EXEC_RSI_LONG
-        exec_rsi_short = EXEC_RSI_SHORT_HIGHVOL if high_vol else EXEC_RSI_SHORT
+        high_vol, exec_rsi_long, exec_rsi_short, sl_atr_mult = high_vol_thresholds(
+            atr_pct,
+            ATR_HIGHVOL_LOOKBACK, ATR_HIGHVOL_QUANTILE,
+            rsi_long_base=EXEC_RSI_LONG, rsi_short_base=EXEC_RSI_SHORT,
+            sl_mult_base=SL_DAILY_ATR,
+            rsi_long_highvol=EXEC_RSI_LONG_HIGHVOL,
+            rsi_short_highvol=EXEC_RSI_SHORT_HIGHVOL,
+            sl_mult_highvol=SL_DAILY_ATR_HIGHVOL,
+        )
 
         self._daily_cache[sym] = {
             "daily_close": float(last_d),
@@ -195,23 +187,20 @@ class MarketEngine:
         close_5 = m5["close"]
         rsi14 = rsi(close_5, RSI_PERIOD).iloc[-1]
         ema20_5 = ema(close_5, EXEC_EMA).iloc[-1]
-        last_c = close_5.iloc[-1]
-        low = m5["low"].iloc[-1]
-        high = m5["high"].iloc[-1]
+        last_c = float(close_5.iloc[-1])
+        open_c = float(m5["open"].iloc[-1])
+        low = float(m5["low"].iloc[-1])
+        high = float(m5["high"].iloc[-1])
 
         # vol-conditioned RSI triggers (Phase 14.2)
         rsi_long = daily.get("exec_rsi_long", EXEC_RSI_LONG)
         rsi_short = daily.get("exec_rsi_short", EXEC_RSI_SHORT)
 
-        # triggers - exact Phase 11 logic, but the regime is LOCKED
-        signal = 0
-        reason = ""
-        if regime == BULL and rsi14 < rsi_long and low <= ema20_5:
-            signal = 1
-            reason = f"BULL + RSI<{rsi_long} + touched EMA20"
-        elif regime == BEAR and rsi14 > rsi_short and high >= ema20_5:
-            signal = -1
-            reason = f"BEAR + RSI>{rsi_short} + touched EMA20"
+        # triggers - Phase 11 logic, but the regime is LOCKED
+        signal, reason = execution_signal(
+            regime, float(rsi14), low, high, float(ema20_5),
+            rsi_long=rsi_long, rsi_short=rsi_short,
+        )
 
         self.state[sym] = {
             "symbol": sym,
@@ -224,10 +213,13 @@ class MarketEngine:
             "sl_atr_mult": daily.get("sl_atr_mult", SL_DAILY_ATR),
             "exec_rsi_long": daily.get("exec_rsi_long", EXEC_RSI_LONG),
             "exec_rsi_short": daily.get("exec_rsi_short", EXEC_RSI_SHORT),
-            "close": float(last_c),
+            "close": last_c,
+            "open": open_c,
+            "high": high,
+            "low": low,
             "rsi_5m": float(rsi14),
             "ema20_5m": float(ema20_5),
-            "ema_dist_pct": (float(last_c) / float(ema20_5) - 1.0) * 100.0 if ema20_5 else 0.0,
+            "ema_dist_pct": (last_c / float(ema20_5) - 1.0) * 100.0 if ema20_5 else 0.0,
             "signal": int(signal),
             "signal_reason": reason,
             "updated": time.time(),

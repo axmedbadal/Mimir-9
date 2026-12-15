@@ -5,12 +5,17 @@ This module runs it LIVE against Binance USDT-M TESTNET futures:
 
   * every 4 hours  : fetch 1D candles -> Daily EMA(20) / ATR(14) -> regime per alt
   * every 5 seconds: fetch 5M candles -> 5M RSI(14) / EMA(20) -> trigger check
-  * LONG  : Bullish regime AND RSI<35 AND close<=EMA(20)   -> market LONG
-  * SHORT : Bearish regime AND RSI>65 AND close>=EMA(20)   -> market SHORT
+  * LONG  : Bullish regime AND RSI<35 AND low<=EMA(20)   -> market LONG
+  * SHORT : Bearish regime AND RSI>65 AND high>=EMA(20)  -> market SHORT
   * sizing: 10 USDT notional per trade
-  * SL    : stop-loss order at Entry -/+ (1.5 x Daily ATR)
+  * SL    : stop-loss order at Entry -/+ (sl_mult x Daily ATR)
   * exit  : if the Daily regime flips against the position -> close immediately
+  * costs : taker fee per side + adverse slippage in SIM fills
   * safety: max 1 position per alt; circuit breaker if paper daily P&L < -$50
+            (flattens open positions and blocks new entries)
+
+The trigger / high-vol threshold rules are shared with the backtest and web
+engine via ``strategies.execution_rules``.
 
 Modes:
   * TESTNET  : BINANCE_TESTNET_API_KEY/SECRET set -> real testnet orders via ccxt
@@ -18,8 +23,8 @@ Modes:
 
 Run standalone:   python paper_trader.py
 """
-import sys, os, time, argparse, uuid
-from datetime import datetime, date
+import sys, os, time, argparse
+from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import numpy as np
@@ -29,11 +34,11 @@ from rich.console import Console
 
 from config import settings
 from features.indicators import ema, atr, rsi
+from strategies.execution_rules import (
+    BULL, BEAR, daily_regime, high_vol_thresholds, execution_signal,
+)
 
 console = Console()
-
-BULL = "BULL"
-BEAR = "BEAR"
 
 
 def _fut_symbol(sym):
@@ -64,21 +69,31 @@ def _build_testnet_exchange(api_key, secret):
 
 
 def _candles(ex, symbol, timeframe, limit):
-    """Fetch OHLCV via ccxt and return a DataFrame indexed by UTC dt."""
+    """Fetch OHLCV via ccxt and return a clean DataFrame indexed by UTC dt."""
     rows = ex.fetch_ohlcv(symbol, timeframe, limit=limit)
     if not rows:
         raise RuntimeError(f"No OHLCV for {symbol} {timeframe}")
     df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+    for col in ("open", "high", "low", "close", "volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=["open", "high", "low", "close"])
     df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
-    return df.set_index("ts").sort_index()
+    df = df.drop_duplicates(subset="ts").set_index("ts").sort_index()
+    if df[(df[["open", "high", "low", "close"]] <= 0).any(axis=1)].shape[0]:
+        raise RuntimeError(f"Invalid price rows for {symbol} {timeframe}")
+    return df
 
 
 class PaperTrader:
     def __init__(self, symbols=None, position_usd=None):
         self.symbols = symbols or settings.SYMBOLS
         self.position_usd = position_usd or settings.PAPER_POSITION_USD
+        if not np.isfinite(self.position_usd) or self.position_usd <= 0:
+            raise ValueError("PAPER_POSITION_USD must be positive and finite")
         self.api_key = settings.BINANCE_TESTNET_API_KEY
         self.secret = settings.BINANCE_TESTNET_SECRET
+        if bool(self.api_key) != bool(self.secret):
+            raise ValueError("Both BINANCE_TESTNET_API_KEY and SECRET must be set, or neither")
         self.live = bool(self.api_key and self.secret)
 
         # testnet futures exchange (orders + testnet candles) OR live spot (data only)
@@ -97,11 +112,16 @@ class PaperTrader:
         self.daily_atr = {}        # symbol -> Daily ATR(14)
         self.daily_ema = {}        # symbol -> Daily EMA(20)
         self.positions = {}        # symbol -> dict(entry, qty, side, sl, daily_atr, ts, order_id, sl_order_id)
-        self.scan = {}             # symbol -> dict(close, rsi, ema20, ema_dist_pct, status)
+        self.scan = {}             # symbol -> dict(open, high, low, close, rsi, ema20, ema_dist_pct)
         self.alerts = []           # rolling alert log (newest last)
+        self._daily_stale = {}     # symbol -> True when the latest refresh failed
+        self._sl_mult = {s: settings.PAPER_SL_DAILY_ATR for s in self.symbols}
+        self._rsi_long = {s: settings.EXEC_RSI_LONG for s in self.symbols}
+        self._rsi_short = {s: settings.EXEC_RSI_SHORT for s in self.symbols}
         self.session = {
-            "day": date.today().isoformat(),
+            "day": datetime.now(timezone.utc).date().isoformat(),
             "start_equity": settings.PAPER_START_BALANCE,
+            "day_start_equity": settings.PAPER_START_BALANCE,
             "equity": settings.PAPER_START_BALANCE,
             "pnl_today": 0.0,
             "trades_taken": 0,
@@ -125,38 +145,77 @@ class PaperTrader:
         console.print(line)
 
     def _mark_equity(self, prices):
+        today = datetime.now(timezone.utc).date().isoformat()
+        if self.session["day"] != today:
+            self.session["day"] = today
+            self.session["day_start_equity"] = self.session["equity"]
+            self.session["pnl_today"] = 0.0
+            if self.halted:
+                self.halted = False
+                self.status = "SCANNING"
+                self._log("new UTC day - daily circuit breaker reset")
         eq = self.session["start_equity"] + self._realized
         for sym, pos in self.positions.items():
             px = prices.get(sym, pos["entry"])
             upnl = (px - pos["entry"]) * pos["qty"] * pos["side"]
             eq += upnl
         self.session["equity"] = eq
-        self.session["pnl_today"] = eq - self.session["start_equity"]
+        self.session["pnl_today"] = eq - self.session["day_start_equity"]
 
     def _circuit_breaker(self):
-        if self.session["pnl_today"] <= settings.PAPER_CIRCUIT_BREAKER_USD:
+        if not self.halted and self.session["pnl_today"] <= settings.PAPER_CIRCUIT_BREAKER_USD:
             self.halted = True
             self.status = "HALTED"
-            self._log("CIRCUIT BREAKER TRIGGERED (paper daily P&L below -$50)")
+            self._log("CIRCUIT BREAKER TRIGGERED (paper daily P&L below -$50) - flattening positions")
+            for sym in list(self.positions.keys()):
+                self._close(sym, "circuit_breaker")
+            self.session["equity"] = self.session["start_equity"] + self._realized
+            self.session["pnl_today"] = self.session["equity"] - self.session["day_start_equity"]
 
     # ------------------------------------------------------- daily regime (4h)
     def refresh_daily(self):
         self._log("Refreshing Daily EMA(20)/ATR(14) regimes...")
+        refreshed = False
         for sym in self.symbols:
             try:
                 daily = _candles(self.ex, self.data_symbol[sym], "1d", limit=60)
-                close = daily["close"]
+                closed = daily.iloc[:-1]                # drop the unclosed forming candle
+                if len(closed) < settings.DAILY_EMA:
+                    raise RuntimeError("not enough closed daily candles")
+                close = closed["close"]
                 ema20 = ema(close, settings.DAILY_EMA).iloc[-1]
-                atr14 = atr(daily, settings.DAILY_ATR_PERIOD).iloc[-1]
-                regime = BULL if close.iloc[-1] > ema20 else BEAR
+                atr14 = atr(closed, settings.DAILY_ATR_PERIOD).iloc[-1]
+                if not np.isfinite(atr14) or atr14 <= 0:
+                    raise RuntimeError("invalid Daily ATR")
+                regime = daily_regime(close.iloc[-1], ema20)
+                atr_pct = (atr(closed, settings.DAILY_ATR_PERIOD) / close.replace(0, np.nan)).dropna()
+                high_vol, rsi_long, rsi_short, sl_mult = high_vol_thresholds(
+                    atr_pct,
+                    settings.ATR_HIGHVOL_LOOKBACK, settings.ATR_HIGHVOL_QUANTILE,
+                    rsi_long_base=settings.EXEC_RSI_LONG,
+                    rsi_short_base=settings.EXEC_RSI_SHORT,
+                    sl_mult_base=settings.PAPER_SL_DAILY_ATR,
+                    rsi_long_highvol=settings.EXEC_RSI_LONG_HIGHVOL,
+                    rsi_short_highvol=settings.EXEC_RSI_SHORT_HIGHVOL,
+                    sl_mult_highvol=settings.EXEC_SL_DAILY_ATR_HIGHVOL,
+                )
                 self.regimes[sym] = regime
                 self.daily_atr[sym] = float(atr14)
                 self.daily_ema[sym] = float(ema20)
+                self._sl_mult[sym] = sl_mult
+                self._rsi_long[sym] = rsi_long
+                self._rsi_short[sym] = rsi_short
+                self._daily_stale[sym] = False
+                refreshed = True
                 self._log(f"{sym.split('/')[0]} regime={regime} close={close.iloc[-1]:.4f} "
                           f"EMA20={ema20:.4f} DailyATR={atr14:.4f}")
             except Exception as e:
+                # Keep the last good regime/ATR but block new entries for this symbol
+                # until a refresh succeeds; exits keep working on the stale values.
+                self._daily_stale[sym] = True
                 self._log(f"daily refresh failed {sym}: {type(e).__name__} {str(e)[:120]}")
-        self._last_daily_refresh = time.time()
+        if refreshed:
+            self._last_daily_refresh = time.time()
 
     # ------------------------------------------------------------ 5M scanner
     def scan_5m(self, sym):
@@ -166,6 +225,9 @@ class PaperTrader:
         ema20_5m = ema(close, settings.EXEC_EMA).iloc[-1]
         last_close = float(close.iloc[-1])
         self.scan[sym] = {
+            "open": float(candle["open"].iloc[-1]),
+            "high": float(candle["high"].iloc[-1]),
+            "low": float(candle["low"].iloc[-1]),
             "close": last_close,
             "rsi": float(rsi14),
             "ema20": float(ema20_5m),
@@ -175,23 +237,31 @@ class PaperTrader:
     def _trigger(self, sym):
         s = self.scan.get(sym)
         regime = self.regimes.get(sym)
-        if not s or not regime:
+        if not s or not regime or self._daily_stale.get(sym):
             return 0, ""
-        rsi14, close, ema20_5m = s["rsi"], s["close"], s["ema20"]
-        if regime == BULL and rsi14 < settings.EXEC_RSI_LONG and close <= ema20_5m:
-            return 1, f"{sym.split('/')[0]} 5M RSI {rsi14:.1f} < 35, close {close:.4f} <= EMA20, BULL regime -> LONG"
-        if regime == BEAR and rsi14 > settings.EXEC_RSI_SHORT and close >= ema20_5m:
-            return -1, f"{sym.split('/')[0]} 5M RSI {rsi14:.1f} > 65, close {close:.4f} >= EMA20, BEAR regime -> SHORT"
+        rsi14 = s["rsi"]
+        ema20_5m = s["ema20"]
+        signal, _ = execution_signal(
+            regime, rsi14, s["low"], s["high"], ema20_5m,
+            rsi_long=self._rsi_long[sym], rsi_short=self._rsi_short[sym],
+        )
+        if signal == 1:
+            return 1, (f"{sym.split('/')[0]} 5M RSI {rsi14:.1f} < {self._rsi_long[sym]}, "
+                       f"low {s['low']:.4f} <= EMA20, BULL regime -> LONG")
+        if signal == -1:
+            return -1, (f"{sym.split('/')[0]} 5M RSI {rsi14:.1f} > {self._rsi_short[sym]}, "
+                        f"high {s['high']:.4f} >= EMA20, BEAR regime -> SHORT")
         return 0, ""
 
     # ----------------------------------------------------------- live actions
     def _open(self, sym, side):
-        if sym in self.positions:
+        if sym in self.positions or self.halted:
             return
-        px = self.scan[sym]["close"]
-        qty = self.position_usd / px
-        sl_dist = settings.PAPER_SL_DAILY_ATR * self.daily_atr.get(sym, px * 0.03)
-        sl_price = px - sl_dist if side == 1 else px + sl_dist
+        px_signal = float(self.scan[sym]["close"])
+        daily_atr = float(self.daily_atr.get(sym, px_signal * 0.03))
+        sl_dist = float(self._sl_mult.get(sym, settings.PAPER_SL_DAILY_ATR)) * daily_atr
+        px = px_signal
+        qty = self.position_usd / px_signal
         order_id = sl_order_id = None
 
         if self.live:
@@ -200,60 +270,100 @@ class PaperTrader:
                 qty = float(self.ex.amount_to_precision(futsym, qty))
                 order = self.ex.create_market_order(futsym, side == 1 and "buy" or "sell", qty)
                 order_id = order.get("id")
-                px = float(order.get("price") or px)
+                fill = order.get("average") or order.get("price")
+                if fill is not None:
+                    fill = float(fill)
+                    if np.isfinite(fill) and fill > 0:
+                        px = fill
+            except Exception as e:
+                self._log(f"entry failed {sym}: {type(e).__name__} {str(e)[:160]}")
+                return
+            sl_price = px - sl_dist if side == 1 else px + sl_dist
+            try:
                 sl_order = self.ex.create_order(
                     futsym, "STOP_MARKET", side == 1 and "sell" or "buy", qty,
                     None, {"stopPrice": sl_price, "reduceOnly": True})
                 sl_order_id = sl_order.get("id")
             except Exception as e:
-                self._log(f"order failed {sym}: {type(e).__name__} {str(e)[:160]}")
-                return
+                self._log(f"SL order failed {sym}: {type(e).__name__} {str(e)[:120]} "
+                          f"- attempting emergency close")
+                try:
+                    self.ex.create_order(
+                        futsym, "MARKET", side == 1 and "sell" or "buy", qty,
+                        None, {"reduceOnly": True})
+                except Exception as e2:
+                    self._log(f"EMERGENCY CLOSE FAILED {sym}: {type(e2).__name__} "
+                              f"{str(e2)[:120]} - tracking naked position without SL")
+                else:
+                    self._log(f"emergency close filled {sym}; entry rolled back, no position tracked")
+                    return
+        else:
+            px = px_signal * (1.0 + side * settings.PAPER_SLIPPAGE_RATE)
+            qty = self.position_usd / px
+            sl_price = px - sl_dist if side == 1 else px + sl_dist
 
         self.positions[sym] = {
             "side": side, "qty": qty, "entry": px, "sl": sl_price,
-            "daily_atr": self.daily_atr.get(sym, px * 0.03),
+            "daily_atr": daily_atr,
             "ts": self._now(), "order_id": order_id, "sl_order_id": sl_order_id,
         }
-        self._log(f"{sym.split('/')[0]} {'LONG' if side == 1 else 'SHORT'} EXECUTED @ ${px:.2f} "
-                  f"| qty {qty:.4f} | SL ${sl_price:.2f} ({(abs(sl_dist) / px) * 100:.1f}%)")
+        self._log(f"{sym.split('/')[0]} {'LONG' if side == 1 else 'SHORT'} EXECUTED @ ${px:.4f} "
+                  f"| qty {qty:.4f} | SL ${sl_price:.4f} ({(abs(sl_dist) / px) * 100:.1f}%)")
 
-    def _close(self, sym, reason):
-        pos = self.positions.pop(sym, None)
+    def _close(self, sym, reason, fill_price=None):
+        pos = self.positions.get(sym)
         if not pos:
             return
-        px = self.scan.get(sym, {}).get("close", pos["entry"])
+        px = float(fill_price if fill_price is not None
+                   else self.scan.get(sym, {}).get("close", pos["entry"]))
         if self.live:
             futsym = self.order_symbol[sym]
             try:
-                if pos.get("sl_order_id"):
-                    try:
-                        self.ex.cancel_order(pos["sl_order_id"], futsym)
-                    except Exception:
-                        pass
-                self.ex.create_order(futsym, "MARKET", pos["side"] == 1 and "sell" or "buy",
-                                     pos["qty"], None, {"reduceOnly": True})
+                order = self.ex.create_order(
+                    futsym, "MARKET", pos["side"] == 1 and "sell" or "buy",
+                    pos["qty"], None, {"reduceOnly": True})
+                if isinstance(order, dict):
+                    ofill = order.get("average") or order.get("price")
+                    if ofill is not None:
+                        ofill = float(ofill)
+                        if np.isfinite(ofill) and ofill > 0:
+                            px = ofill
             except Exception as e:
-                self._log(f"close failed {sym}: {type(e).__name__} {str(e)[:120]}")
+                self._log(f"close failed {sym}: {type(e).__name__} {str(e)[:120]} - position kept")
+                return
+            if pos.get("sl_order_id"):
+                try:
+                    self.ex.cancel_order(pos["sl_order_id"], futsym)
+                except Exception:
+                    pass
+        else:
+            px = px * (1.0 - pos["side"] * settings.PAPER_SLIPPAGE_RATE)
+
+        self.positions.pop(sym, None)
         gross = (px - pos["entry"]) * pos["qty"] * pos["side"]
-        fee = px * pos["qty"] * settings.FEE_RATE
-        pnl = gross - fee
+        entry_fee = pos["entry"] * pos["qty"] * settings.FEE_RATE
+        exit_fee = px * pos["qty"] * settings.FEE_RATE
+        pnl = gross - entry_fee - exit_fee
         self._realized += pnl
         self.session["trades_taken"] += 1
         if pnl > 0:
             self.session["wins"] += 1
         else:
             self.session["losses"] += 1
-        self._log(f"CLOSE {sym.split('/')[0]} ({reason}) @ ${px:.2f} | P&L {pnl:+.2f} USDT")
+        self._log(f"CLOSE {sym.split('/')[0]} ({reason}) @ ${px:.4f} | P&L {pnl:+.2f} USDT")
 
     def _check_sl(self, sym):
         pos = self.positions.get(sym)
         s = self.scan.get(sym)
         if not pos or not s:
             return
-        if pos["side"] == 1 and s["close"] <= pos["sl"]:
-            self._close(sym, "stop_loss")
-        elif pos["side"] == -1 and s["close"] >= pos["sl"]:
-            self._close(sym, "stop_loss")
+        op = s.get("open", s["close"])
+        low = s.get("low", s["close"])
+        high = s.get("high", s["close"])
+        if pos["side"] == 1 and low <= pos["sl"]:
+            self._close(sym, "stop_loss", min(op, pos["sl"]))
+        elif pos["side"] == -1 and high >= pos["sl"]:
+            self._close(sym, "stop_loss", max(op, pos["sl"]))
 
     def _check_regime_flip(self, sym):
         pos = self.positions.get(sym)
@@ -267,8 +377,6 @@ class PaperTrader:
 
     # ------------------------------------------------------------- main tick
     def tick(self):
-        if self.halted:
-            return
         # 1) daily regime refresh every 4 hours
         if time.time() - self._last_daily_refresh >= settings.DAILY_REFRESH_SECONDS:
             self.refresh_daily()
@@ -280,31 +388,34 @@ class PaperTrader:
                 prices[sym] = self.scan[sym]["close"]
                 if sym in self.positions:
                     self._check_regime_flip(sym)
-                    self._check_sl(sym)
-                if sym not in self.positions:
+                    if sym in self.positions:
+                        self._check_sl(sym)
+                if not self.halted and sym not in self.positions:
                     side, msg = self._trigger(sym)
                     if side != 0:
                         self._open(sym, side)
-                        self._log(msg)
+                        if sym in self.positions:
+                            self._log(msg)
             except Exception as e:
                 console.print(f"[dim]scan failed {sym}: {type(e).__name__} {str(e)[:100]}[/]")
-        # 3) session metrics + circuit breaker
+        # 3) session metrics + circuit breaker (flattens positions when tripped)
         self._mark_equity(prices)
         self._circuit_breaker()
         if self.halted:
-            console.print("[bold red]CIRCUIT BREAKER TRIGGERED - bot halted.[/]")
+            console.print("[bold red]CIRCUIT BREAKER ACTIVE - no new entries; "
+                          "positions flattened and daily halt resets next UTC day.[/]")
 
     def run(self):
         self.refresh_daily()
         console.print(f"[bold cyan]MIMIR-9 LIVE PAPER | mode={self.live and 'TESTNET' or 'SIM'} | "
                       f"scan every {settings.PAPER_SCAN_SECONDS}s[/]")
         try:
-            while not self.halted:
+            while True:
                 self.tick()
                 time.sleep(settings.PAPER_SCAN_SECONDS)
         except KeyboardInterrupt:
             console.print("\n[dim]paper trader stopped[/]")
-        self.session["pnl_today"] = self.session["equity"] - self.session["start_equity"]
+        self.session["pnl_today"] = self.session["equity"] - self.session["day_start_equity"]
 
 
 if __name__ == "__main__":

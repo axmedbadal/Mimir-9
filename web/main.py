@@ -17,12 +17,13 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from web.core.engine import MarketEngine, ema, fetch_klines, rsi
+from web.core.engine import MarketEngine, ema, fetch_klines, rsi, BINANCE_SYMBOLS
 from web.core.tracker import PaperTracker
+from intelligence.market_intelligence import build_market_intelligence
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = BASE_DIR / "templates"
@@ -34,6 +35,7 @@ tracker = PaperTracker()
 # latest full state broadcast to clients
 LATEST = {"state": {}, "positions": {}, "metrics": {}, "signals": [], "ts": 0}
 TRADE_SIGNALS = []          # rolling signal log (newest last)
+_LAST_INTELLIGENCE = None   # read-only snapshot cache for diffing "what changed"
 
 
 class ConnectionManager:
@@ -49,44 +51,58 @@ class ConnectionManager:
             self.active.remove(ws)
 
     async def broadcast(self, payload: dict):
-        dead = []
+        if not self.active:
+            return
         data = json.dumps(payload, default=str)
-        for ws in self.active:
-            try:
-                await ws.send_text(data)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.disconnect(ws)
+        sockets = list(self.active)
+        results = await asyncio.gather(
+            *(ws.send_text(data) for ws in sockets), return_exceptions=True)
+        for ws, res in zip(sockets, results):
+            if isinstance(res, Exception):
+                self.disconnect(ws)
 
 
 manager = ConnectionManager()
 
 
 async def _run_tick():
-    """One 5s cycle: refresh market state, run paper logic, broadcast."""
-    global LATEST, TRADE_SIGNALS
+    """One 5s cycle: refresh market state, run paper logic, broadcast.
 
-    engine.refresh()
-    state = engine.state
+    All blocking network / SQLite work runs in worker threads so the FastAPI
+    event loop stays responsive for HTTP and WebSocket clients.
+    """
+    global LATEST, TRADE_SIGNALS, _LAST_INTELLIGENCE
 
-    # paper trading: open on fresh signals, manage SL / regime-flip exits
-    for sym, st in state.items():
-        if sym in tracker.positions:
-            continue
-        if st.get("signal") != 0 and st.get("close") is not None:
-            sl_mult = st.get("sl_atr_mult")
-            pos = tracker.open_position(sym, st["signal"], st["close"],
-                                        st["daily_atr14"] or st["close"] * 0.03,
-                                        sl_mult=sl_mult)
-            if pos:
-                stamp = time.strftime("%H:%M:%S")
-                log = (f"[{stamp}] {sym} {'LONG' if st['signal'] == 1 else 'SHORT'} @ ${st['close']:.4f} "
-                       f"| Daily ATR SL: ${pos['sl']:.4f}")
-                TRADE_SIGNALS.append(log)
-                TRADE_SIGNALS = TRADE_SIGNALS[-50:]
+    await asyncio.to_thread(engine.refresh)
+    state = dict(engine.state)
 
-    closures, partials = tracker.manage(state)
+    def _paper_cycle():
+        opened = []
+        # paper trading: open on fresh signals, manage SL / regime-flip exits
+        for sym, st in state.items():
+            if sym in tracker.positions:
+                continue
+            if st.get("signal") != 0 and st.get("close") is not None:
+                sl_mult = st.get("sl_atr_mult")
+                pos = tracker.open_position(sym, st["signal"], st["close"],
+                                            st["daily_atr14"] or st["close"] * 0.03,
+                                            sl_mult=sl_mult)
+                if pos:
+                    opened.append((sym, st, pos))
+        closures, partials = tracker.manage(state)
+        metrics = tracker.metrics(state)
+        active = tracker.active_positions(state)
+        return opened, closures, partials, metrics, active
+
+    opened, closures, partials, metrics, active = await asyncio.to_thread(_paper_cycle)
+
+    for sym, st, pos in opened:
+        stamp = time.strftime("%H:%M:%S")
+        log = (f"[{stamp}] {sym} {'LONG' if st['signal'] == 1 else 'SHORT'} @ ${pos['entry']:.4f} "
+               f"| Daily ATR SL: ${pos['sl']:.4f}")
+        TRADE_SIGNALS.append(log)
+        TRADE_SIGNALS = TRADE_SIGNALS[-50:]
+
     for sym, side, reason, pnl, exit_px in closures:
         stamp = time.strftime("%H:%M:%S")
         tag = "LONG" if side == 1 else "SHORT"
@@ -98,12 +114,17 @@ async def _run_tick():
         TRADE_SIGNALS.append(f"[{stamp}] {sym} {tag}: 50% closed at ${exit_px:.4f} ({pnl:+.2f} USDT). SL moved to Breakeven.")
         TRADE_SIGNALS = TRADE_SIGNALS[-50:]
 
-    metrics = tracker.metrics(state)
+    # Phase 15 read-only intelligence snapshot (no orders / no strategy changes)
+    intelligence = build_market_intelligence(
+        state, metrics=metrics, positions=active, previous=_LAST_INTELLIGENCE)
+    _LAST_INTELLIGENCE = intelligence
+
     LATEST = {
         "state": state,
         "positions": tracker.positions,
-        "active_positions": tracker.active_positions(state),
+        "active_positions": active,
         "metrics": metrics,
+        "intelligence": intelligence,
         "session_metrics": {
             "total_equity": metrics["equity"],
             "open_pnl": metrics["open_pnl"],
@@ -120,14 +141,14 @@ async def _run_tick():
 
 
 async def background_loop():
-    """Run every 5 seconds."""
-    await _run_tick()
+    """Run every 5 seconds. The first tick is guarded too so a startup outage
+    cannot silently kill the background task."""
     while True:
-        await asyncio.sleep(5)
         try:
             await _run_tick()
         except Exception as e:
             print(f"[main] tick error: {type(e).__name__} {str(e)[:150]}")
+        await asyncio.sleep(5)
 
 
 @asynccontextmanager
@@ -149,6 +170,46 @@ async def index():
 @app.get("/api/state")
 async def api_state():
     return LATEST
+
+
+@app.get("/api/intelligence")
+async def api_intelligence():
+    """Read-only Phase 15 market intelligence snapshot (no side effects)."""
+    snapshot = LATEST.get("intelligence")
+    if not snapshot:
+        snapshot = build_market_intelligence(
+            dict(engine.state), metrics=LATEST.get("metrics") or {})
+    return snapshot
+
+
+@app.get("/api/intelligence/{symbol}")
+async def api_intelligence_symbol(symbol: str):
+    """Read-only Phase 15 intelligence card for one symbol."""
+    snapshot = LATEST.get("intelligence")
+    if not snapshot:
+        snapshot = build_market_intelligence(
+            dict(engine.state), metrics=LATEST.get("metrics") or {})
+    raw = symbol.upper()
+    symbols = snapshot.get("symbols", {})
+    pair = None
+    if raw in symbols:
+        pair = raw
+    else:
+        for p, bsym in BINANCE_SYMBOLS.items():
+            if bsym == raw:
+                pair = p
+                break
+    if pair is None:
+        raise HTTPException(status_code=404, detail=f"unknown symbol: {symbol}")
+    return {
+        "schema_version": snapshot["schema_version"],
+        "mode": snapshot["mode"],
+        "as_of": snapshot["as_of"],
+        "read_only": True,
+        "informational_only": True,
+        "disclaimer": snapshot["disclaimer"],
+        "symbol": symbols[pair],
+    }
 
 
 @app.post("/api/partial/{symbol}")
@@ -212,10 +273,18 @@ async def api_klines(symbol: str):
       candles, ema, volume, bb_upper, bb_lower, rsi, zscore
     zscore = (close - BB mid) / BB std (20, 2) - the BB-normalised distance.
     """
-    bsym = symbol.upper()
-    if not bsym.endswith("USDT"):
-        bsym = f"{bsym}USDT"
-    df = fetch_klines(bsym, "5m", 300)
+    raw = symbol.upper()
+    if raw in BINANCE_SYMBOLS:
+        bsym = BINANCE_SYMBOLS[raw]           # e.g. "SOL" -> "SOLUSDT"
+    elif raw in BINANCE_SYMBOLS.values():
+        bsym = raw                            # e.g. "SOLUSDT"
+    else:
+        raise HTTPException(status_code=404, detail=f"unknown symbol: {symbol}")
+    try:
+        df = await asyncio.to_thread(fetch_klines, bsym, "5m", 300)
+    except Exception as e:
+        raise HTTPException(status_code=502,
+                            detail=f"market data unavailable: {type(e).__name__}")
 
     def to_series(series):
         rows = []

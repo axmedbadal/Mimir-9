@@ -36,7 +36,9 @@ CREATE TABLE IF NOT EXISTS trades (
 
 class Tracker:
     def __init__(self, db_path=settings.DB_PATH):
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        db_path = os.fspath(db_path)
+        if db_path != ":memory:":
+            os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self.db_path = db_path
         self.conn = sqlite3.connect(db_path)
         self.conn.execute(SCHEMA)

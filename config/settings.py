@@ -87,6 +87,9 @@ INITIAL_CAPITAL = 100_000.0
 # Council
 CONSENSUS_THRESHOLD = 0.55
 ML_MIN_P = 0.55       # hard Oracle approval gate: skip any hypothesis with P(win) < this
+VOL_SURGE_MULT = 1.5       # impulse-validation volume vs its 20-bar average
+LIQ_VETO_FRAC = 0.5        # veto entries when volume falls below this fraction of normal
+ATR_SPREAD_VETO = EXEC_ATR_EXPAND_MIN  # veto shrinking volatility below this ATR ratio
 
 # Trading costs (taker+maker realistic spot)
 FEE_RATE = 0.001         # 0.1% taker on binance
@@ -104,9 +107,11 @@ BINANCE_TESTNET_URL = "https://testnet.binancefuture.com/fapi/v1"   # USDT-M fut
 PAPER_POSITION_USD = 10.0      # 10 USDT notional per trade (execution test, not P&L)
 PAPER_START_BALANCE = 10_000.0  # paper equity reference for session metrics
 PAPER_SCAN_SECONDS = 5         # 5M scan cadence (spec: every 5 seconds)
-DAILY_REFRESH_SECONDS = 4 * 3600   # 1D regime refresh cadence (spec: every 4 hours)
+DAILY_REFRESH_SECONDS = 4 * 3600   # 1D regime refresh cadence for paper_trader (every 4 hours)
+REGIME_LOCK_SECONDS = 3600     # web engine: locked daily regime recompute cadence (1 hour)
 PAPER_CIRCUIT_BREAKER_USD = -50.0  # halt paper session below this daily P&L
 PAPER_SL_DAILY_ATR = 1.5       # SL = 1.5 x DAILY ATR (same as backtest exit)
+PAPER_SLIPPAGE_RATE = BASE_SLIPPAGE  # assumed market-order slippage in paper fills
 
 # ---------------------------------------------------------------------------
 # Phase 14.2: risk hardening (concurrency, correlation, vol-conditioned params)

@@ -3,7 +3,9 @@
 Input : 20-candle lookback of the feature matrix (window of CAUSAL features).
 Arch  : Linear proj -> N x TransformerEncoder(2 layers, nhead=4, d_ff=128, drop=0.4)
         -> Global Average Pooling -> Dense(1, Sigmoid) -> P(up / profitable next bar).
-Loss  : BinaryCrossEntropy. Split 70/15/15. Early stopping (patience=10).
+Loss  : BinaryCrossEntropy. Chronological 70/15/15 split with a purge gap
+        (lookback-1 samples) to prevent overlapping windows crossing splits.
+        Early stopping (patience=10).
 """
 
 import os
@@ -87,30 +89,42 @@ def make_window_dataset(fmat, lookback=settings.LOOKBACK,
     return np.array(rows, dtype=np.float32), np.array(ys, dtype=np.float32), feat_cols
 
 
-def split_70_15_15(X, y):
+def split_70_15_15(X, y, purge=0):
+    """Chronological split: train / val / test in time order.
+
+    ``purge`` samples are dropped at each boundary so that overlapping
+    lookback windows (``purge = lookback - 1``) cannot leak across train/val
+    or val/test. No shuffling.
+    """
     n = len(X)
-    n_t = int(n * settings.TRAIN_SPLIT)
-    n_v = int(n * settings.VAL_SPLIT)
-    idx = np.random.RandomState(0).permutation(n)
-    train = idx[:n_t]
-    val = idx[n_t:n_t + n_v]
-    test = idx[n_t + n_v:]
-    return (X[train], y[train]), (X[val], y[val]), (X[test], y[test])
+    purge = max(0, int(purge))
+    tr_end = int(n * settings.TRAIN_SPLIT)
+    val_end = int(n * (settings.TRAIN_SPLIT + settings.VAL_SPLIT))
+    val_start = tr_end + purge
+    test_start = val_end + purge
+    if tr_end <= 0 or val_start >= val_end or test_start >= n:
+        raise ValueError(
+            f"not enough samples for chronological split: n={n} purge={purge}")
+    return ((X[:tr_end], y[:tr_end]),
+            (X[val_start:val_end], y[val_start:val_end]),
+            (X[test_start:], y[test_start:]))
 
 
 def train_oracle(fmat, path=None, epochs=settings.EPOCHS,
-                 patience=settings.EARLY_STOP_PATIENCE, verbose=True):
+                 patience=settings.EARLY_STOP_PATIENCE, verbose=True, purge=None):
     path = path or settings.ORACLE_PATH
+    if purge is None:
+        purge = max(0, int(settings.LOOKBACK) - 1)
     X, y, feat_cols = make_window_dataset(fmat)
-    (Xtr, ytr), (Xv, yv), (Xte, yte) = split_70_15_15(X, y)
+    (Xtr, ytr), (Xv, yv), (Xte, yte) = split_70_15_15(X, y, purge=purge)
 
     scaler = FeatureScaler()
     # fit scaler on training windows only, reshape to 2D for per-column stats
     scaler.fit(Xtr.reshape(-1, Xtr.shape[2]))
 
-    Xtr_s = scaler.transform(Xtr).reshape(Xtr.shape)
-    Xv_s = scaler.transform(Xv).reshape(Xv.shape)
-    Xte_s = scaler.transform(Xte).reshape(Xte.shape)
+    Xtr_s = scaler.transform(Xtr).reshape(Xtr.shape).astype(np.float32)
+    Xv_s = scaler.transform(Xv).reshape(Xv.shape).astype(np.float32)
+    Xte_s = scaler.transform(Xte).reshape(Xte.shape).astype(np.float32)
 
     model = OracleTransformer(X.shape[2], lookback=X.shape[1])
     opt = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-4)
@@ -166,7 +180,7 @@ def train_oracle(fmat, path=None, epochs=settings.EPOCHS,
     }, path)
     if verbose:
         print(f"  oracle saved -> {path} | test acc: "
-              f"{acc(model, torch.from_numpy(scaler.transform(Xte).reshape(Xte.shape)), torch.from_numpy(yte))*100:.1f}%")
+              f"{acc(model, torch.from_numpy(Xte_s), torch.from_numpy(yte))*100:.1f}%")
     return model, scaler, feat_cols
 
 
@@ -190,7 +204,8 @@ def load_oracle(path=None):
 
 def predict_prob(model, scaler, feat_cols, window_np):
     """window_np: (lookback, F) raw feature matrix slice -> P(up) scalar."""
-    x = scaler.transform(window_np[np.newaxis, ...])
+    window = np.asarray(window_np, dtype=np.float32)[np.newaxis, ...]
+    x = scaler.transform(window).astype(np.float32)
     with torch.no_grad():
         p = model(torch.from_numpy(x)).item()
     return p

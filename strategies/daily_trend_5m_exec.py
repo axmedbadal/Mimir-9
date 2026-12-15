@@ -46,14 +46,21 @@ def generate_signals(df_features, regime_series=None):
     d_regime = df_features.get("f_daily_regime", 0.5)
 
     # ---- Volatility-conditioned execution thresholds (Phase 14.2) ----
-    # Causal: daily ATR% vs its rolling quantile over ATR_HIGHVOL_WINDOW_5M bars
-    # (~20 trading days). When daily vol is in the top quintile, demand a deeper
-    # pullback (RSI 30/70 instead of 35/65) and use a wider 2.0x DailyATR stop.
+    # Causal, matching strategies.execution_rules.high_vol_thresholds and the
+    # live engine/paper trader: daily ATR% is compared with its rolling
+    # ATR_HIGHVOL_LOOKBACK-day quantile computed on ONE observation per UTC day
+    # (closed daily candles, expanded back down to the 5M grid). When daily vol
+    # is in the top quintile, demand a deeper pullback (RSI 30/70 instead of
+    # 35/65) and use a wider 2.0x DailyATR stop.
     daily_atr_pct = (df_features["f_macro_atr14"] / df_features["f_macro_close"].replace(0, np.nan))
-    atr_pct_hist = daily_atr_pct.rolling(
-        settings.ATR_HIGHVOL_WINDOW_5M, min_periods=settings.ATR_HIGHVOL_WINDOW_5M // 2
+    day_key = daily_atr_pct.index.floor("D")
+    daily_obs = daily_atr_pct.groupby(day_key).first()
+    atr_pct_hist = daily_obs.rolling(
+        settings.ATR_HIGHVOL_LOOKBACK,
+        min_periods=settings.ATR_HIGHVOL_LOOKBACK,
     ).quantile(settings.ATR_HIGHVOL_QUANTILE)
-    high_vol_mode = (daily_atr_pct >= atr_pct_hist).fillna(False).astype(float)
+    day_hv = (daily_obs >= atr_pct_hist).fillna(False).astype(float)
+    high_vol_mode = pd.Series(day_key.map(day_hv).astype(float), index=df_features.index).fillna(0.0)
     df_features["f_high_vol_mode"] = high_vol_mode
     df_features["f_sl_atr_mult"] = np.where(
         high_vol_mode > 0.5, settings.EXEC_SL_DAILY_ATR_HIGHVOL, settings.PAPER_SL_DAILY_ATR)

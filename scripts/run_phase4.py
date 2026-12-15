@@ -91,11 +91,11 @@ def train_oracle_for_symbol(sym, path, epochs=80):
             continue
         X.append(win); y.append(labels[bi])
     X = np.array(X, dtype=np.float32); y = np.array(y, dtype=np.float32)
-    (Xtr, ytr), (Xv, yv), _ = split_70_15_15(X, y)
+    (Xtr, ytr), (Xv, yv), _ = split_70_15_15(X, y, purge=settings.LOOKBACK - 1)
     torch.manual_seed(42)
     scaler = FeatureScaler(); scaler.fit(Xtr.reshape(-1, Xtr.shape[2]))
-    Xtr_s = scaler.transform(Xtr).reshape(Xtr.shape)
-    Xv_s = scaler.transform(Xv).reshape(Xv.shape)
+    Xtr_s = scaler.transform(Xtr).reshape(Xtr.shape).astype(np.float32)
+    Xv_s = scaler.transform(Xv).reshape(Xv.shape).astype(np.float32)
     model = OracleTransformer(X.shape[2], lookback=X.shape[1])
     opt = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-4)
     crit = torch.nn.BCELoss()
@@ -143,7 +143,7 @@ class WindowPredictor:
         win = fmat[self.feat_cols].iloc[i - self.lookback + 1:i + 1].values.astype(np.float32)
         if np.isnan(win).all():
             return 0.5
-        x = self.scaler.transform(win).reshape(1, self.lookback, -1)
+        x = self.scaler.transform(win).reshape(1, self.lookback, -1).astype(np.float32)
         with torch.no_grad():
             p = self.model(torch.from_numpy(x)).item()
         return float(p)

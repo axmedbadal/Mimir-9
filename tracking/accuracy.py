@@ -31,7 +31,7 @@ def _directional_accuracy(pnl):
 def rolling_accuracy(pnl, window):
     """Rolling win-rate over the last `window` closed signals (only full windows)."""
     got = {}
-    pnl = pnl.reset_index(drop=True)
+    pnl = pnl.dropna().reset_index(drop=True)
     for w in window:
         if len(pnl) >= w:
             win = float((pnl.iloc[-w:] > 0).mean() * 100.0)
@@ -90,9 +90,9 @@ def compute_accuracy(trades, windows=(50, 100)):
             "win_rate_pct": 0.0, "by_council": None, "cumulative_pnl_pct": 0.0,
             "max_dd_pct": 0.0,
         }
-    cum_pnl = df["pnl_usd"].fillna(0.0).cumsum()
-    peak = cum_pnl.cummax()
-    dd = ((cum_pnl - peak) / (peak.abs() + 1e-9)).min() * 100.0 if len(cum_pnl) else 0.0
+    equity = settings.INITIAL_CAPITAL + df["pnl_usd"].fillna(0.0).cumsum()
+    peak = equity.cummax().clip(lower=settings.INITIAL_CAPITAL)
+    dd = ((equity - peak) / peak).min() * 100.0 if len(equity) else 0.0
     return {
         "n_trades": len(df),
         "overall_acc_pct": round(_directional_accuracy(df["pnl_usd"]), 2),

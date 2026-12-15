@@ -9,5 +9,11 @@ models/*.pt
 logs/
 *.log
 
+# runtime SQLite database (created/migrated on first run)
+tracking/mimir.db
+tracking/*.db-journal
+tracking/*.db-wal
+tracking/*.db-shm
+
 .DS_Store
 Thumbs.db
