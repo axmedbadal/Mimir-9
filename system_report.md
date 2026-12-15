@@ -76,7 +76,8 @@ Mimir-9/
 │   ├── execution_rules.py        # Shared daily regime / high-vol / 5M trigger helpers
 │   └── daily_trend_5m_exec.py    # Phase 11 vectorized signal generator (alpha/exec split)
 ├── intelligence/
-│   └── market_intelligence.py    # Phase 15 pure read-only intelligence snapshot builder
+│   ├── market_intelligence.py    # Phase 15 pure read-only intelligence snapshot builder
+│   └── research_context.py       # Phase 15 public read-only derivatives/orderbook context cache
 ├── council/
 │   └── agents.py                 # MarketState + 20+ agents + Council + accuracy weights (legacy)
 ├── ml/
@@ -98,7 +99,8 @@ Mimir-9/
 │   ├── test_paper_tracker.py     # accounting, gaps, persistence, halts
 │   ├── test_paper_trader.py      # SIM/testnet failure handling
 │   ├── test_backtest_and_ml.py   # lookahead, entry regime, purged split, dtype
-│   └── test_intelligence.py      # read-only boundaries, evidence, unavailable data, diffs
+│   ├── test_intelligence.py      # read-only boundaries, evidence, unavailable data, diffs
+│   └── test_research_context.py  # public provider parsing, failures, cache TTL, snapshot feed
 ├── web/
 │   ├── main.py                   # FastAPI app + WebSocket + endpoints
 │   ├── core/
@@ -441,14 +443,23 @@ never writes to SQLite, and never modifies its inputs.
   (`funding_rate`, `open_interest`, `orderbook_imbalance`, `onchain_flows`, `news_events`,
   `liquidations`) are explicitly `unavailable`/`null` unless supplied. Staleness is reported from
   `updated` with `STALE_AFTER_SECONDS = 90`.
+- **Public research context (`intelligence/research_context.py`):** best-effort, keyless public
+  Binance endpoints supply real `funding_rate` (futures premium index), `open_interest` (futures
+  open-interest value in USD), and `orderbook_imbalance` (spot depth top-50 notional imbalance in
+  `[-1, 1]`). A TTL cache (`RESEARCH_CONTEXT_REFRESH_SECONDS = 300`,
+  `RESEARCH_CONTEXT_TIMEOUT_SECONDS = 8`) refreshes in a dedicated background task so failed/slow
+  endpoints can never delay or alter the trading tick; failures keep the last good snapshot or
+  report unavailable. `onchain_flows`, `news_events`, and `liquidations` remain explicit
+  `unavailable` because no verified keyless public source is wired (values are never fabricated).
 - **Portfolio/research attribution:** copies existing paper metrics/position symbols without
   mutation; Council and Oracle attribution are explicitly `unavailable` because active Phase 11
   trades store `council_score`/`ml_prob` as NULL.
 - **What changed:** `compute_changes(previous, current)` compares regime, high-vol mode, and
   trigger state between snapshots (in-memory diff, no persistence).
-- **Web integration:** `_run_tick` builds the snapshot and includes it in `/api/state`/WebSocket;
-  `/api/intelligence` and `/api/intelligence/{symbol}` return the latest snapshot with no trading
-  side effects. The dashboard shows a compact read-only panel.
+- **Web integration:** `_run_tick` builds the snapshot (using the read-only research-context cache)
+  and includes it in `/api/state`/WebSocket; `/api/intelligence` and `/api/intelligence/{symbol}`
+  return the latest snapshot with no trading side effects. The dashboard shows a compact read-only
+  panel.
 
 ---
 
@@ -464,7 +475,8 @@ never writes to SQLite, and never modifies its inputs.
 | Portfolio / halts | `MAX_CONCURRENT_POSITIONS=2`, `CORRELATION_VETO_THRESHOLD=0.7`, `CORR_RETURN_WINDOW=20`, `DAILY_HALT_PCT=-0.05`, `MAX_DD_HALT_PCT=-0.15` |
 | Oracle (research) | `LOOKBACK=10`, horizon 6, `d_model=64`, `nhead=4`, `d_ff=128`, `drop=0.4`, 2 layers, 200 epochs, patience 10, chronological purged split |
 | Walk-forward | train 20000, test 2000, step 2000 |
-| Risk (legacy module) | slippage base 0.05%, correlation 0.7, daily halt −3%, max DD −12% |
+| Risk (legacy module) | slippage base 0.05%, correlation 0.7, daily halt -3%, max DD -12% |
+| Phase 15 research context | `RESEARCH_CONTEXT_REFRESH_SECONDS=300`, `RESEARCH_CONTEXT_TIMEOUT_SECONDS=8.0` (read-only, best-effort public endpoints) |
 | Fees/costs | `FEE_RATE=0.001` (0.1% taker/side), `BASE_SLIPPAGE=0.0005`, `PAPER_SLIPPAGE_RATE=0.0005` |
 | Paper (Phase 12) | `PAPER_POSITION_USD=10`, start $10k, scan 5 s, daily regime 4 h, breaker −$50 |
 | Phase 14/14.1 | `PAPER_SL_DAILY_ATR=1.5`, `REGIME_FLIP_COOLDOWN=3600` (tracker), `REGIME_LOCK_SECONDS=3600`, `DAILY_REFRESH_SECONDS=14400` |
@@ -539,6 +551,9 @@ artifacts ignored by git.
   current deployment.
 - Phase 15 intelligence is deliberately read-only and informational: missing research inputs are
   reported as unavailable rather than filled with placeholder numbers, and trigger labels describe
-  objective market conditions only — the layer never places or recommends trades.
+  objective market conditions only - the layer never places or recommends trades. Public keyless
+  Binance endpoints supply funding rate, open-interest value, and orderbook imbalance; on-chain
+  flows, news events, and liquidations remain explicitly unavailable because no verified public
+  source is wired.
 - Tests use temporary SQLite databases and avoid network calls; cached data under `data/` may be
   stale, so offline validation should read cached CSVs directly rather than invoking a fetch.

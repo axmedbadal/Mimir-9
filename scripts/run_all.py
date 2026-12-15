@@ -28,6 +28,7 @@ MODULES = [
     "web.core.engine",
     "web.core.tracker",
     "intelligence.market_intelligence",
+    "intelligence.research_context",
     "web.main",
     "paper_trader",
 ]

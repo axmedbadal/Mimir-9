@@ -134,5 +134,9 @@ EXEC_SL_DAILY_ATR_HIGHVOL = 2.0       # SL multiplier in high-vol mode (default 
 DAILY_HALT_PCT = -0.05                # halt when daily P&L < -5% of starting equity
 MAX_DD_HALT_PCT = -0.15               # halt when peak-to-trough equity drawdown > -15%
 
+# Phase 15 read-only public research context (best-effort, no API keys)
+RESEARCH_CONTEXT_REFRESH_SECONDS = 300
+RESEARCH_CONTEXT_TIMEOUT_SECONDS = 8.0
+
 for d in (DATA_DIR, MODEL_DIR, LOG_DIR):
     os.makedirs(d, exist_ok=True)

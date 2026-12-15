@@ -29,7 +29,9 @@ DISCLAIMER = (
     "trading advice."
 )
 
-# Research inputs that are not supplied by the active public-data pipeline.
+# Research inputs surfaced by Phase 15. Public derivatives/orderbook context
+# supplies funding_rate/open_interest/orderbook_imbalance when available; the
+# remaining fields stay explicitly unavailable without a verified public source.
 RESEARCH_FIELDS = (
     "funding_rate",
     "open_interest",

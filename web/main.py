@@ -14,16 +14,18 @@ Run:  uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 import asyncio
 import json
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from config import settings
 from web.core.engine import MarketEngine, ema, fetch_klines, rsi, BINANCE_SYMBOLS
 from web.core.tracker import PaperTracker
 from intelligence.market_intelligence import build_market_intelligence
+from intelligence.research_context import ResearchContextCache
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = BASE_DIR / "templates"
@@ -31,11 +33,26 @@ STATIC_DIR = BASE_DIR / "static"
 
 engine = MarketEngine()
 tracker = PaperTracker()
+_RESEARCH_CACHE = ResearchContextCache(
+    ttl=getattr(settings, "RESEARCH_CONTEXT_REFRESH_SECONDS", 300),
+    timeout=getattr(settings, "RESEARCH_CONTEXT_TIMEOUT_SECONDS", 8.0),
+)
 
 # latest full state broadcast to clients
 LATEST = {"state": {}, "positions": {}, "metrics": {}, "signals": [], "ts": 0}
 TRADE_SIGNALS = []          # rolling signal log (newest last)
 _LAST_INTELLIGENCE = None   # read-only snapshot cache for diffing "what changed"
+
+
+def _intelligence_snapshot():
+    snapshot = LATEST.get("intelligence")
+    if snapshot:
+        return snapshot
+    return build_market_intelligence(
+        dict(engine.state),
+        metrics=LATEST.get("metrics") or {},
+        derivatives=_RESEARCH_CACHE.snapshot(),
+    )
 
 
 class ConnectionManager:
@@ -116,7 +133,8 @@ async def _run_tick():
 
     # Phase 15 read-only intelligence snapshot (no orders / no strategy changes)
     intelligence = build_market_intelligence(
-        state, metrics=metrics, positions=active, previous=_LAST_INTELLIGENCE)
+        state, metrics=metrics, positions=active,
+        derivatives=_RESEARCH_CACHE.snapshot(), previous=_LAST_INTELLIGENCE)
     _LAST_INTELLIGENCE = intelligence
 
     LATEST = {
@@ -151,11 +169,36 @@ async def background_loop():
         await asyncio.sleep(5)
 
 
+async def research_context_loop():
+    """Best-effort refresh of read-only Phase 15 public research context.
+
+    Runs independently of the trading tick so slow/failed public endpoints can
+    never delay or alter market state, paper trading, or orders.
+    """
+    refresh_seconds = max(
+        30.0, float(getattr(settings, "RESEARCH_CONTEXT_REFRESH_SECONDS", 300)))
+    while True:
+        try:
+            await asyncio.to_thread(_RESEARCH_CACHE.refresh, list(engine.symbols))
+        except Exception as e:
+            print(f"[main] research context error: {type(e).__name__} {str(e)[:150]}")
+        await asyncio.sleep(refresh_seconds)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(background_loop())
-    yield
-    task.cancel()
+    tasks = [
+        asyncio.create_task(background_loop()),
+        asyncio.create_task(research_context_loop()),
+    ]
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 app = FastAPI(title="MIMIR-9 Web Dashboard", lifespan=lifespan)
@@ -175,20 +218,13 @@ async def api_state():
 @app.get("/api/intelligence")
 async def api_intelligence():
     """Read-only Phase 15 market intelligence snapshot (no side effects)."""
-    snapshot = LATEST.get("intelligence")
-    if not snapshot:
-        snapshot = build_market_intelligence(
-            dict(engine.state), metrics=LATEST.get("metrics") or {})
-    return snapshot
+    return _intelligence_snapshot()
 
 
 @app.get("/api/intelligence/{symbol}")
 async def api_intelligence_symbol(symbol: str):
     """Read-only Phase 15 intelligence card for one symbol."""
-    snapshot = LATEST.get("intelligence")
-    if not snapshot:
-        snapshot = build_market_intelligence(
-            dict(engine.state), metrics=LATEST.get("metrics") or {})
+    snapshot = _intelligence_snapshot()
     raw = symbol.upper()
     symbols = snapshot.get("symbols", {})
     pair = None
