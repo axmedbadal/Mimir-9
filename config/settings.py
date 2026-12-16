@@ -141,5 +141,25 @@ LIQUIDATION_WINDOW_SECONDS = 3600
 LIQUIDATION_RECONNECT_SECONDS = 5
 LIQUIDATION_STREAM_URL = "wss://fstream.binance.com/ws/!forceOrder@arr"
 
+# ---------------------------------------------------------------------------
+# Phase 16: research-conditioned risk filters (entry vetoes only, config-gated)
+# ---------------------------------------------------------------------------
+# Master switch: enabled after walk-forward validation (scripts/run_phase16.py):
+# baseline 35 trades / +4.49% / PF 1.366 / DD -7.43% vs filtered 29 trades /
+# +8.66% / PF 1.923 / DD -6.08% (real cached 5m data + real funding history).
+# Set False to restore exact Phase 11/14.2 baseline behavior.
+PHASE16_ENABLED = True
+# Funding-regime alignment: withdraw new LONG entries when the latest Binance
+# funding rate is negative and new SHORT entries when it is positive. Rates are
+# per-8h (0.0001 = 0.01%). Missing funding data fails OPEN (never blocks).
+PHASE16_FUNDING_FILTER_ENABLED = True
+PHASE16_FUNDING_LONG_MIN = 0.0
+PHASE16_FUNDING_SHORT_MAX = 0.0
+# Liquidation-cascade veto: live-only (no keyless historical liquidation tape),
+# therefore NOT walk-forward validated; disabled by default. Requires the
+# public force-order stream and fails OPEN when the stream is not connected.
+PHASE16_LIQUIDATION_FILTER_ENABLED = False
+PHASE16_LIQUIDATION_CASCADE_USD = 5_000_000.0
+
 for d in (DATA_DIR, MODEL_DIR, LOG_DIR):
     os.makedirs(d, exist_ok=True)

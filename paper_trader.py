@@ -34,6 +34,8 @@ from rich.console import Console
 
 from config import settings
 from features.indicators import ema, atr, rsi
+from intelligence.research_context import fetch_funding_context
+from risk.research_filters import evaluate_entry_filters
 from strategies.execution_rules import (
     BULL, BEAR, daily_regime, high_vol_thresholds, execution_signal,
 )
@@ -133,8 +135,29 @@ class PaperTrader:
         self.status = "STARTING"
         self._last_daily_refresh = 0.0
         self._realized = 0.0
+        # Phase 16 (config-gated): latest public research context + log throttle
+        self._research_ctx = {}
+        self._last_research_refresh = 0.0
+        self._filter_log = {}
 
     # --------------------------------------------------------------- helpers
+    def _refresh_research_context(self):
+        """Refresh public funding context for the Phase 16 entry guard."""
+        if not getattr(settings, "PHASE16_ENABLED", False):
+            return
+        now = time.time()
+        refresh = float(getattr(settings, "RESEARCH_CONTEXT_REFRESH_SECONDS", 300))
+        if now - self._last_research_refresh < refresh:
+            return
+        self._last_research_refresh = now
+        timeout = float(getattr(settings, "RESEARCH_CONTEXT_TIMEOUT_SECONDS", 8.0))
+        for sym in self.symbols:
+            try:
+                ctx = fetch_funding_context(sym, timeout=timeout)
+            except Exception:
+                ctx = {}
+            if ctx:
+                self._research_ctx[sym] = ctx
     def _now(self):
         return datetime.now().strftime("%H:%M:%S")
 
@@ -380,6 +403,8 @@ class PaperTrader:
         # 1) daily regime refresh every 4 hours
         if time.time() - self._last_daily_refresh >= settings.DAILY_REFRESH_SECONDS:
             self.refresh_daily()
+        # 1b) Phase 16 public funding context (no-op while disabled)
+        self._refresh_research_context()
         # 2) scan 5M + manage positions + triggers for every alt
         prices = {}
         for sym in self.symbols:
@@ -393,9 +418,19 @@ class PaperTrader:
                 if not self.halted and sym not in self.positions:
                     side, msg = self._trigger(sym)
                     if side != 0:
-                        self._open(sym, side)
-                        if sym in self.positions:
-                            self._log(msg)
+                        allowed, reason = evaluate_entry_filters(
+                            sym, side, self._research_ctx.get(sym, {}))
+                        if not allowed:
+                            key = (sym, side, reason)
+                            now = time.time()
+                            if now - self._filter_log.get(key, 0.0) >= 300.0:
+                                self._filter_log[key] = now
+                                self._log(f"{sym.split('/')[0]} entry BLOCKED "
+                                          f"(Phase 16): {reason}")
+                        else:
+                            self._open(sym, side)
+                            if sym in self.positions:
+                                self._log(msg)
             except Exception as e:
                 console.print(f"[dim]scan failed {sym}: {type(e).__name__} {str(e)[:100]}[/]")
         # 3) session metrics + circuit breaker (flattens positions when tripped)

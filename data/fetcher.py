@@ -6,6 +6,7 @@ import re
 import ccxt
 import pandas as pd
 import numpy as np
+import requests
 
 import sys
 import os.path
@@ -93,6 +94,56 @@ def _swap_symbol(symbol):
     """Map spot symbol to perpetual swap symbol for funding/OI endpoints."""
     base, quote = symbol.split("/")
     return f"{base}/{quote}:{quote}"
+
+
+def fetch_funding_history(symbol, start_ms=None, end_ms=None, timeout=15.0):
+    """Fetch settled Binance USDT-M funding-rate history (public, keyless).
+
+    Used by the Phase 16 walk-forward filter validation.  Returns a DataFrame
+    indexed by UTC funding timestamp with column ``fundingRate``.  Empty
+    DataFrame on no data; raises on HTTP/network errors so callers can decide
+    whether to fail open.
+    """
+    pair = str(symbol).replace("/", "").upper()
+    rows = []
+    cursor = int(start_ms) if start_ms is not None else None
+    end = int(end_ms) if end_ms is not None else None
+    url = "https://fapi.binance.com/fapi/v1/fundingRate"
+    for _ in range(20):
+        params = {"symbol": pair, "limit": 1000}
+        if cursor is not None:
+            params["startTime"] = cursor
+        if end is not None:
+            params["endTime"] = end
+        resp = requests.get(url, params=params, timeout=timeout)
+        resp.raise_for_status()
+        page = resp.json()
+        if not isinstance(page, list) or not page:
+            break
+        rows.extend(page)
+        last_ts = int(page[-1]["fundingTime"])
+        if len(page) < 1000:
+            break
+        if end is not None and last_ts >= end:
+            break
+        next_cursor = last_ts + 1
+        if cursor is not None and next_cursor <= cursor:
+            break
+        cursor = next_cursor
+    if not rows:
+        return pd.DataFrame(columns=["fundingRate"])
+    clean = []
+    for row in rows:
+        try:
+            clean.append((int(row["fundingTime"]), float(row["fundingRate"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not clean:
+        return pd.DataFrame(columns=["fundingRate"])
+    df = pd.DataFrame(clean, columns=["ts", "fundingRate"])
+    df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+    df = df.drop_duplicates(subset="ts").set_index("ts").sort_index()
+    return df[["fundingRate"]]
 
 
 def fetch_funding_rates(symbol, limit=100):

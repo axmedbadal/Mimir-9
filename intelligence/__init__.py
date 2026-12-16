@@ -9,6 +9,7 @@ from intelligence.market_intelligence import (
 from intelligence.research_context import (
     LiquidationTracker,
     ResearchContextCache,
+    fetch_funding_context,
     fetch_news_events,
     fetch_onchain_flows,
     fetch_research_context,
@@ -22,6 +23,7 @@ __all__ = [
     "build_market_intelligence",
     "build_symbol_intelligence",
     "compute_changes",
+    "fetch_funding_context",
     "fetch_news_events",
     "fetch_onchain_flows",
     "fetch_research_context",

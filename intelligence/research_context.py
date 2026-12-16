@@ -231,6 +231,18 @@ def fetch_symbol_research_context(pair, timeout=DEFAULT_TIMEOUT):
     return out
 
 
+def fetch_funding_context(pair, timeout=DEFAULT_TIMEOUT):
+    """Lightweight funding-only public context (used by Phase 16 live guard)."""
+    bsym = _binance_symbol(pair)
+    if not bsym:
+        return {}
+    try:
+        value = _fetch_funding_rate(bsym, timeout)
+    except Exception:
+        value = None
+    return {"funding_rate": value} if value is not None else {}
+
+
 # ---------------------------------------------------------------------------
 # On-chain activity / flow context (native public chain APIs)
 # ---------------------------------------------------------------------------

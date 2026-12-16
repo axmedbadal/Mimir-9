@@ -28,6 +28,7 @@ markets. It was built in discrete phases (1 → 14.2), each adding a layer:
 | 14.1 | **Whipsaw fix**: locked daily regime + 1h flip cooldown |
 | 14.2 | **Risk hardening**: portfolio limits (concurrency/correlation), vol-conditioned execution, drawdown halts, dead-code removal |
 | 15 | **Market Intelligence & Research layer** (read-only, versioned evidence/context API + dashboard panel; no orders/mutations) |
+| 16 | **Research-conditioned entry risk filters** (`risk/research_filters.py`, config-gated; funding-regime alignment walk-forward validated and enabled; optional live liquidation-cascade veto off by default; entry vetoes only, never signals/resizes/exits) |
 | Hardening | Causal macro alignment, shared execution rules, corrected paper/backtest accounting, chronological purged ML split, test suite |
 
 **Scope note:** the Phase 11/14.x live and backtest pipeline is the production path. The
@@ -470,6 +471,49 @@ never writes to SQLite, and never modifies its inputs.
   return the latest snapshot with no trading side effects. The dashboard shows a compact read-only
   panel.
 
+### Phase 16: Research-Conditioned Entry Risk Filters (`risk/research_filters.py`)
+
+Config-gated **vetoes on new entries only** layered on the Phase 11/14.2 strategy. They never
+generate signals, never resize positions, and never alter exits/stops/circuit breakers/Phase 15
+output. With the master switch off, behavior is identical to the existing system.
+
+- **Master switch:** `PHASE16_ENABLED` gates everything. Missing/non-finite research data always
+  fails **open** (an outage never blocks trading or silently halts the system).
+- **Funding-regime alignment (walk-forward validated):** new LONG entries require latest Binance
+  funding rate `>= PHASE16_FUNDING_LONG_MIN` (default `0.0`); new SHORT entries require
+  `<= PHASE16_FUNDING_SHORT_MAX` (default `0.0`). Rates are settled/per-8h Binance USDT-M rates.
+  Rationale: don't take longs while the perpetual carry is negative, or shorts while it is positive.
+  - Backtest: `WalkForwardBacktest(research_filter=...)` fetches real settled funding history via
+    `data.fetcher.fetch_funding_history` (public keyless `/fapi/v1/fundingRate`), forward-fills
+    causally to the 5m grid (`fundingTime <= bar timestamp`), and excludes vetoed entries before
+    the portfolio constraint pass. Funding outages fail open per symbol.
+  - Live: the web tick reads the Phase 15 public `funding_rate` context and logs blocked entries to
+    `TRADE_SIGNALS` (throttled); standalone `paper_trader.py` refreshes funding context on the
+    Phase 15 TTL and applies the same guard. Exits/management continue untouched.
+- **Liquidation-cascade veto (live-only, disabled by default):** optional `PHASE16_LIQUIDATION_FILTER_ENABLED`
+  blocks new LONGs when rolling LONG liquidations exceed `PHASE16_LIQUIDATION_CASCADE_USD` or new
+  SHORTs on a SHORT squeeze, using the Phase 15 force-order stream; requires `stream_connected`
+  and fails open otherwise. No keyless historical liquidation tape exists, so this filter is
+  **not** walk-forward validated and stays off by default.
+- **Observability:** `BacktestResult.filter_blocked` reports vetoed signal bars per symbol;
+  blocked live entries are visible in the signal log and never placed.
+- **Walk-forward validation (real data, 10 folds, net fees; `scripts/run_phase16.py --offline-cache`):**
+
+  | Metric | Baseline | Phase 16 funding alignment |
+  |--------|----------|----------------------------|
+  | trades | 35 | 29 |
+  | total return | +4.49% | +8.66% |
+  | max drawdown | -7.43% | -6.08% |
+  | profit factor | 1.366 | 1.923 |
+  | win rate | 48.57% | 48.28% |
+  | expectancy R | 0.261 | 0.481 |
+  | SQN | 1.02 | 1.62 |
+
+  Because it passed the walk-forward comparison (higher return/PF/expectancy/SQN with lower
+  drawdown), the funding-alignment filter is enabled by default (`PHASE16_ENABLED=True`); setting
+  it to `False` restores the exact baseline. Caveat: the validation window has 29 filtered trades,
+  so this remains a modest-sample result.
+
 ---
 
 ## 15. Key Parameters (`config/settings.py`)
@@ -486,6 +530,7 @@ never writes to SQLite, and never modifies its inputs.
 | Walk-forward | train 20000, test 2000, step 2000 |
 | Risk (legacy module) | slippage base 0.05%, correlation 0.7, daily halt -3%, max DD -12% |
 | Phase 15 research context | `RESEARCH_CONTEXT_REFRESH_SECONDS=300`, `RESEARCH_CONTEXT_TIMEOUT_SECONDS=8.0`, `LIQUIDATION_WINDOW_SECONDS=3600`, `LIQUIDATION_RECONNECT_SECONDS=5`, `LIQUIDATION_STREAM_URL=wss://fstream.binance.com/ws/!forceOrder@arr` (read-only, best-effort public sources) |
+| Phase 16 entry filters | `PHASE16_ENABLED=True` (enabled after walk-forward validation; set `False` to restore exact baseline), `PHASE16_FUNDING_FILTER_ENABLED=True`, `PHASE16_FUNDING_LONG_MIN=0.0`, `PHASE16_FUNDING_SHORT_MAX=0.0`, `PHASE16_LIQUIDATION_FILTER_ENABLED=False` (live-only, unvalidated), `PHASE16_LIQUIDATION_CASCADE_USD=5000000` |
 | Fees/costs | `FEE_RATE=0.001` (0.1% taker/side), `BASE_SLIPPAGE=0.0005`, `PAPER_SLIPPAGE_RATE=0.0005` |
 | Paper (Phase 12) | `PAPER_POSITION_USD=10`, start $10k, scan 5 s, daily regime 4 h, breaker −$50 |
 | Phase 14/14.1 | `PAPER_SL_DAILY_ATR=1.5`, `REGIME_FLIP_COOLDOWN=3600` (tracker), `REGIME_LOCK_SECONDS=3600`, `DAILY_REFRESH_SECONDS=14400` |
@@ -508,6 +553,10 @@ python scripts/run_all.py
 # Phase 11 gate: GROSS vs NET walk-forward (raw Phase 11 signals + Phase 14.2 constraints)
 python scripts/run_phase11.py
 python scripts/run_phase11.py --smoke   # single short fold via constructor args
+
+# Phase 16 entry-filter walk-forward validation (baseline vs funding alignment)
+python scripts/run_phase16.py
+python scripts/run_phase16.py --offline-cache   # read existing data/*.csv as-is
 
 # refresh data for SOL/XRP/ADA/XLM
 python scripts/fetch_phase11.py
@@ -567,5 +616,13 @@ artifacts ignored by git.
   The dashboard intelligence rows expose a `DATA n/6` coverage tag and show the real research
   values (funding, open interest, orderbook imbalance, on-chain activity, headlines,
   liquidations) in the row tooltip.
+- Phase 16 research-conditioned entry vetoes are config-gated and layered on top of the active
+  Phase 11/14.2 rules: funding-regime alignment withdraws new LONGs on negative funding and new
+  SHORTs on positive funding; exits/stops/sizing/portfolio limits/circuit breakers are unchanged.
+  It is enabled after a walk-forward comparison against baseline on real cached data + real
+  settled Binance funding history (29 vs 35 trades, +8.66% vs +4.49% return, PF 1.923 vs 1.366,
+  max DD -6.08% vs -7.43%); set `PHASE16_ENABLED=False` to restore the exact baseline. Missing
+  funding data fails open. The live-only liquidation-cascade veto is disabled by default because
+  no keyless historical liquidation tape exists to validate it.
 - Tests use temporary SQLite databases and avoid network calls; cached data under `data/` may be
   stale, so offline validation should read cached CSVs directly rather than invoking a fetch.

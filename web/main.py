@@ -26,6 +26,7 @@ from web.core.engine import MarketEngine, ema, fetch_klines, rsi, BINANCE_SYMBOL
 from web.core.tracker import PaperTracker
 from intelligence.market_intelligence import build_market_intelligence
 from intelligence.research_context import LiquidationTracker, ResearchContextCache
+from risk.research_filters import evaluate_entry_filters
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = BASE_DIR / "templates"
@@ -55,6 +56,7 @@ def _research_context_snapshot():
 LATEST = {"state": {}, "positions": {}, "metrics": {}, "signals": [], "ts": 0}
 TRADE_SIGNALS = []          # rolling signal log (newest last)
 _LAST_INTELLIGENCE = None   # read-only snapshot cache for diffing "what changed"
+_FILTER_LOG = {}            # throttle repeated Phase 16 veto log lines
 
 
 def _intelligence_snapshot():
@@ -108,11 +110,20 @@ async def _run_tick():
 
     def _paper_cycle():
         opened = []
+        blocked = []
+        filter_ctx = (_research_context_snapshot()
+                      if getattr(settings, "PHASE16_ENABLED", False) else {})
         # paper trading: open on fresh signals, manage SL / regime-flip exits
         for sym, st in state.items():
             if sym in tracker.positions:
                 continue
             if st.get("signal") != 0 and st.get("close") is not None:
+                # Phase 16 entry vetoes (no-op when PHASE16_ENABLED is False)
+                allowed, reason = evaluate_entry_filters(
+                    sym, st["signal"], filter_ctx.get(sym, {}))
+                if not allowed:
+                    blocked.append((sym, st["signal"], reason))
+                    continue
                 sl_mult = st.get("sl_atr_mult")
                 pos = tracker.open_position(sym, st["signal"], st["close"],
                                             st["daily_atr14"] or st["close"] * 0.03,
@@ -122,15 +133,31 @@ async def _run_tick():
         closures, partials = tracker.manage(state)
         metrics = tracker.metrics(state)
         active = tracker.active_positions(state)
-        return opened, closures, partials, metrics, active
+        return opened, closures, partials, metrics, active, blocked
 
-    opened, closures, partials, metrics, active = await asyncio.to_thread(_paper_cycle)
+    opened, closures, partials, metrics, active, blocked = await asyncio.to_thread(_paper_cycle)
 
     for sym, st, pos in opened:
         stamp = time.strftime("%H:%M:%S")
         log = (f"[{stamp}] {sym} {'LONG' if st['signal'] == 1 else 'SHORT'} @ ${pos['entry']:.4f} "
                f"| Daily ATR SL: ${pos['sl']:.4f}")
         TRADE_SIGNALS.append(log)
+        TRADE_SIGNALS = TRADE_SIGNALS[-50:]
+
+    filter_now = time.time()
+    for sym, side, reason in blocked:
+        key = (sym, side, reason)
+        if filter_now - _FILTER_LOG.get(key, 0.0) < 300.0:
+            continue
+        _FILTER_LOG[key] = filter_now
+        if len(_FILTER_LOG) > 200:
+            for stale in [k for k, ts in _FILTER_LOG.items()
+                          if filter_now - ts >= 300.0]:
+                _FILTER_LOG.pop(stale, None)
+        stamp = time.strftime("%H:%M:%S")
+        tag = "LONG" if side == 1 else "SHORT"
+        TRADE_SIGNALS.append(
+            f"[{stamp}] {sym} {tag} entry BLOCKED (Phase 16): {reason}")
         TRADE_SIGNALS = TRADE_SIGNALS[-50:]
 
     for sym, side, reason, pnl, exit_px in closures:

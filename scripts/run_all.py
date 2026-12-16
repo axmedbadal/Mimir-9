@@ -25,6 +25,7 @@ MODULES = [
     "council.agents",
     "statarb.kalman_spread",
     "risk.institutional",
+    "risk.research_filters",
     "web.core.engine",
     "web.core.tracker",
     "intelligence.market_intelligence",

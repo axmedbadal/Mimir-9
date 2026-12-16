@@ -25,6 +25,7 @@ from config import settings
 from features.microstructure import compute_feature_matrix
 from strategies.daily_trend_5m_exec import generate_signals
 from features.indicators import atr
+from risk.research_filters import funding_blocked_indices, resolve_filter_config
 
 
 def _minutes_per_candle():
@@ -68,12 +69,17 @@ class WalkForwardBacktest:
                  step_candles=settings.WALK_STEP_CANDLES,
                  position_fraction=0.5, data_cache=True,
                  council=None, oracle=None, ml_min_p=settings.ML_MIN_P,
-                 exit_cfg=None):
+                 exit_cfg=None, research_filter=None, funding_data=None):
         """Raw-signal walk-forward engine.
 
         ``council`` / ``oracle`` / ``ml_min_p`` are accepted only for API
         compatibility with legacy research scripts and are deliberately IGNORED:
         the active pipeline runs pure Phase 11 signals with no agent or ML gating.
+
+        ``research_filter`` is an optional Phase 16 filter config override (see
+        ``risk.research_filters.resolve_filter_config``); when omitted the
+        settings-based config is used and defaults to disabled.  ``funding_data``
+        optionally injects real funding-rate history for tests/offline replays.
         """
         self.symbols = symbols or settings.SYMBOLS
         if capital <= 0 or not np.isfinite(capital):
@@ -95,6 +101,9 @@ class WalkForwardBacktest:
         self.position_fraction = position_fraction
         self.data_cache = data_cache
         self.exit_cfg = exit_cfg          # e.g. {"sl_atr":1.5,"tp_atr":2.0,"time_stop":24}
+        self.research_filter = resolve_filter_config(research_filter)
+        self.funding_data = funding_data or {}
+        self.filter_blocked = {s: 0 for s in self.symbols}
         self.halted = False
         self.halt_cause = None
 
@@ -105,6 +114,60 @@ class WalkForwardBacktest:
         for sym in self.symbols:
             data[sym] = load_multi_timeframe(sym, cache=self.data_cache)
         return data
+
+    def _load_funding(self, data):
+        """Load real settled funding history for the Phase 16 guard.
+
+        Returns {symbol: Series(fundingRate, index=UTC ts)}.  Missing history
+        is skipped and the filter fails open for that symbol (an endpoint
+        outage must not silently change the strategy into a halt).
+        """
+        if not (self.research_filter.get("enabled")
+                and self.research_filter.get("funding_enabled")):
+            return {}
+        raw = None
+        if self.funding_data:
+            raw = dict(self.funding_data)
+        else:
+            starts = [data[s]["df"].index.min() for s in self.symbols
+                      if len(data[s]["df"])]
+            ends = [data[s]["df"].index.max() for s in self.symbols
+                    if len(data[s]["df"])]
+            if not starts or not ends:
+                return {}
+            start_ms = int(min(starts).timestamp() * 1000) - 86400 * 1000
+            end_ms = int(max(ends).timestamp() * 1000)
+            try:
+                from data.fetcher import fetch_funding_history
+            except Exception:
+                return {}
+            raw = {}
+            for sym in self.symbols:
+                try:
+                    raw[sym] = fetch_funding_history(
+                        sym, start_ms=start_ms, end_ms=end_ms)
+                except Exception as e:
+                    print(f"[backtest] funding history unavailable for {sym}: "
+                          f"{type(e).__name__} {str(e)[:120]}")
+        out = {}
+        for sym, frame in (raw or {}).items():
+            series = None
+            if isinstance(frame, pd.DataFrame) and "fundingRate" in frame.columns:
+                if len(frame):
+                    series = pd.Series(
+                        pd.to_numeric(frame["fundingRate"], errors="coerce").values,
+                        index=pd.to_datetime(frame.index, utc=True), dtype=float)
+            elif isinstance(frame, pd.Series):
+                series = pd.to_numeric(frame, errors="coerce").astype(float)
+                try:
+                    series.index = pd.to_datetime(series.index, utc=True)
+                except Exception:
+                    series = None
+            if series is not None:
+                series = series.dropna().sort_index()
+                if len(series):
+                    out[sym] = series
+        return out
 
     def _folds(self, total_len):
         """Return list of (train_start, test_start, test_end) for this instance."""
@@ -425,6 +488,8 @@ class WalkForwardBacktest:
     # ------------------------------------------------------------ orchestrator
     def run(self, progress=None):
         data = self._load()
+        funding_series = self._load_funding(data)
+        self.filter_blocked = {s: 0 for s in self.symbols}
         results_trades = []
         equity_frames = []
 
@@ -468,16 +533,31 @@ class WalkForwardBacktest:
                 fmat = fmat[valid]
                 sig = sig.loc[fmat.index]
                 logret = pd.Series(np.log(fmat["close"]).diff(), index=fmat.index, dtype=float)
-                prepared[sym] = (fmat, sig, logret)
+                # Phase 16 config-gated entry vetoes (fail-open without funding)
+                blocked_funding = set()
+                if (self.research_filter.get("enabled")
+                        and self.research_filter.get("funding_enabled")):
+                    fseries = funding_series.get(sym)
+                    if fseries is not None and len(fseries):
+                        aligned = fseries.reindex(fmat.index, method="ffill")
+                        blocked_funding = funding_blocked_indices(
+                            sig["signal"], aligned, self.research_filter)
+                        self.filter_blocked[sym] = (
+                            self.filter_blocked.get(sym, 0) + len(blocked_funding))
+                prepared[sym] = (fmat, sig, logret, blocked_funding)
 
             # aligned log-return grid for the correlation veto
             logret_df = pd.concat({s: p[2] for s, p in prepared.items()}, axis=1).sort_index()
 
             # ---- pass 1: unconstrained candidate trades (entry/exit windows)
+            # Phase 16 vetoed entries are excluded before the portfolio pass so
+            # a blocked candidate cannot reserve a slot / trigger a correlation
+            # veto against a surviving trade.
             candidates = {}
-            for sym, (fmat, sig, _) in prepared.items():
+            for sym, (fmat, sig, _, blocked_funding) in prepared.items():
                 trs = []
-                self._simulate_symbol(fmat, sig, sub_cap, sym, {}, trs)
+                self._simulate_symbol(fmat, sig, sub_cap, sym, {}, trs,
+                                      skip_entries=blocked_funding)
                 candidates[sym] = trs
 
             # ---- portfolio constraint pass (max concurrent + correlation veto)
@@ -486,11 +566,12 @@ class WalkForwardBacktest:
             # ---- pass 2: constrained simulation
             fold_trades = []
             sym_equity = []
-            for sym, (fmat, sig, _) in prepared.items():
+            for sym, (fmat, sig, _, blocked_funding) in prepared.items():
                 eq = {}
                 trs = []
+                skip = set(blocked_funding) | set(rejected.get(sym, set()))
                 self._simulate_symbol(fmat, sig, sub_cap, sym, eq, trs,
-                                      skip_entries=rejected.get(sym, set()))
+                                      skip_entries=skip)
                 fold_trades.extend(trs)
                 sym_equity.append(pd.Series(eq).sort_index())
 
@@ -524,16 +605,19 @@ class WalkForwardBacktest:
         all_eq = pd.concat(equity_frames).sort_index() if equity_frames else pd.Series(dtype=float)
         all_eq = all_eq[~all_eq.index.duplicated(keep="last")]
         return BacktestResult(results_trades, all_eq, self.capital,
-                              halted=self.halted, halt_cause=self.halt_cause)
+                              halted=self.halted, halt_cause=self.halt_cause,
+                              filter_blocked=dict(self.filter_blocked))
 
 
 class BacktestResult:
-    def __init__(self, trades, equity, initial_capital, halted=False, halt_cause=None):
+    def __init__(self, trades, equity, initial_capital, halted=False, halt_cause=None,
+                 filter_blocked=None):
         self.trades = trades
         self.equity = equity
         self.initial_capital = initial_capital
         self.halted = halted
         self.halt_cause = halt_cause
+        self.filter_blocked = filter_blocked or {}
 
     @property
     def final_equity(self):
