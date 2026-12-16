@@ -444,13 +444,22 @@ never writes to SQLite, and never modifies its inputs.
   `liquidations`) are explicitly `unavailable`/`null` unless supplied. Staleness is reported from
   `updated` with `STALE_AFTER_SECONDS = 90`.
 - **Public research context (`intelligence/research_context.py`):** best-effort, keyless public
-  Binance endpoints supply real `funding_rate` (futures premium index), `open_interest` (futures
-  open-interest value in USD), and `orderbook_imbalance` (spot depth top-50 notional imbalance in
-  `[-1, 1]`). A TTL cache (`RESEARCH_CONTEXT_REFRESH_SECONDS = 300`,
-  `RESEARCH_CONTEXT_TIMEOUT_SECONDS = 8`) refreshes in a dedicated background task so failed/slow
-  endpoints can never delay or alter the trading tick; failures keep the last good snapshot or
-  report unavailable. `onchain_flows`, `news_events`, and `liquidations` remain explicit
-  `unavailable` because no verified keyless public source is wired (values are never fabricated).
+  sources supply real data for all research fields:
+  - `funding_rate` - Binance futures premium index.
+  - `open_interest` - Binance futures open-interest value in USD.
+  - `orderbook_imbalance` - Binance spot top-50 depth notional imbalance in `[-1, 1]`.
+  - `onchain_flows` - native public-chain activity/flows: Solana RPC 60-second transaction
+    sample, XRPL latest validated ledger payments/volume, Blockchair Cardano 24h transactions,
+    Blockchair Stellar 24h transactions/operations. Each value carries its explicit `source`,
+    `metric`, and `window`/ledger fields so the differing native windows are transparent.
+  - `news_events` - recent CoinDesk / Cointelegraph / Decrypt public RSS plus per-asset Google
+    News RSS items matched to the asset by title/summary aliases.
+  - `liquidations` - rolling Binance futures public `!forceOrder@arr` stream aggregated per
+    symbol (long/short/total notional over `LIQUIDATION_WINDOW_SECONDS`).
+  A TTL cache (`RESEARCH_CONTEXT_REFRESH_SECONDS = 300`,
+  `RESEARCH_CONTEXT_TIMEOUT_SECONDS = 8`) refreshes REST/RSS context in a dedicated background
+  task; the liquidation stream runs independently. Failed/slow endpoints can never delay or alter
+  the trading tick, and missing values stay explicitly `unavailable` (never fabricated).
 - **Portfolio/research attribution:** copies existing paper metrics/position symbols without
   mutation; Council and Oracle attribution are explicitly `unavailable` because active Phase 11
   trades store `council_score`/`ml_prob` as NULL.
@@ -476,7 +485,7 @@ never writes to SQLite, and never modifies its inputs.
 | Oracle (research) | `LOOKBACK=10`, horizon 6, `d_model=64`, `nhead=4`, `d_ff=128`, `drop=0.4`, 2 layers, 200 epochs, patience 10, chronological purged split |
 | Walk-forward | train 20000, test 2000, step 2000 |
 | Risk (legacy module) | slippage base 0.05%, correlation 0.7, daily halt -3%, max DD -12% |
-| Phase 15 research context | `RESEARCH_CONTEXT_REFRESH_SECONDS=300`, `RESEARCH_CONTEXT_TIMEOUT_SECONDS=8.0` (read-only, best-effort public endpoints) |
+| Phase 15 research context | `RESEARCH_CONTEXT_REFRESH_SECONDS=300`, `RESEARCH_CONTEXT_TIMEOUT_SECONDS=8.0`, `LIQUIDATION_WINDOW_SECONDS=3600`, `LIQUIDATION_RECONNECT_SECONDS=5`, `LIQUIDATION_STREAM_URL=wss://fstream.binance.com/ws/!forceOrder@arr` (read-only, best-effort public sources) |
 | Fees/costs | `FEE_RATE=0.001` (0.1% taker/side), `BASE_SLIPPAGE=0.0005`, `PAPER_SLIPPAGE_RATE=0.0005` |
 | Paper (Phase 12) | `PAPER_POSITION_USD=10`, start $10k, scan 5 s, daily regime 4 h, breaker −$50 |
 | Phase 14/14.1 | `PAPER_SL_DAILY_ATR=1.5`, `REGIME_FLIP_COOLDOWN=3600` (tracker), `REGIME_LOCK_SECONDS=3600`, `DAILY_REFRESH_SECONDS=14400` |
@@ -551,9 +560,12 @@ artifacts ignored by git.
   current deployment.
 - Phase 15 intelligence is deliberately read-only and informational: missing research inputs are
   reported as unavailable rather than filled with placeholder numbers, and trigger labels describe
-  objective market conditions only - the layer never places or recommends trades. Public keyless
-  Binance endpoints supply funding rate, open-interest value, and orderbook imbalance; on-chain
-  flows, news events, and liquidations remain explicitly unavailable because no verified public
-  source is wired.
+  objective market conditions only - the layer never places or recommends trades. All six research
+  fields are wired to real keyless public sources (Binance derivatives/depth, native Solana/XRPL
+  and Blockchair Cardano/Stellar on-chain endpoints, CoinDesk/Cointelegraph/Decrypt RSS, and the
+  Binance forced-order WebSocket); any endpoint outage leaves that field explicitly unavailable.
+  The dashboard intelligence rows expose a `DATA n/6` coverage tag and show the real research
+  values (funding, open interest, orderbook imbalance, on-chain activity, headlines,
+  liquidations) in the row tooltip.
 - Tests use temporary SQLite databases and avoid network calls; cached data under `data/` may be
   stale, so offline validation should read cached CSVs directly rather than invoking a fetch.

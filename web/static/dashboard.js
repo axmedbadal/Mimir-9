@@ -178,11 +178,55 @@ function renderIntelligence(intel) {
     none: "No active trigger",
     unknown: "Data unavailable"
   };
+  const compactUsd = v => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "--";
+    return "$" + new Intl.NumberFormat("en-US", {
+      notation: "compact", maximumFractionDigits: 2
+    }).format(n);
+  };
+
   pairs.forEach(p => {
     const c = symbols[p];
     const row = document.createElement("div");
     row.className = "intel-row";
-    row.title = (c.evidence || []).map(e => e.detail).join("\n");
+
+    const rc = c.research_context || {};
+    const rcVal = field => rc[field] && rc[field].status === "available"
+      ? rc[field].value : null;
+    const research = [];
+    const funding = rcVal("funding_rate");
+    if (funding != null) research.push(`Funding: ${(Number(funding) * 100).toFixed(4)}%`);
+    const oi = rcVal("open_interest");
+    if (oi != null) research.push(`Open interest: ${compactUsd(oi)}`);
+    const imbalance = rcVal("orderbook_imbalance");
+    if (imbalance != null) research.push(`Orderbook imbalance: ${Number(imbalance).toFixed(3)}`);
+    const onchain = rcVal("onchain_flows");
+    if (onchain) {
+      if (onchain.metric === "latest_validated_ledger") {
+        research.push(`On-chain: ${onchain.transactions} TX latest ledger, ` +
+          `${onchain.payments} payments, ${Number(onchain.payment_volume_xrp).toLocaleString()} XRP`);
+      } else if (onchain.window_seconds === 60) {
+        research.push(`On-chain: ${Number(onchain.transactions).toLocaleString()} TX/60s`);
+      } else if (onchain.window_seconds === 86400) {
+        research.push(`On-chain: ${Number(onchain.transactions).toLocaleString()} TX/24h`);
+      } else {
+        research.push(`On-chain: ${onchain.transactions} TX (${onchain.metric || "metric"})`);
+      }
+    }
+    const news = rcVal("news_events");
+    if (news) {
+      research.push(`News: ${news.length} matched item(s)`);
+      if (news[0] && news[0].title) research.push(`  ${news[0].title}`);
+    }
+    const liq = rcVal("liquidations");
+    if (liq) {
+      research.push(`Liquidations: ${compactUsd(liq.total_liquidations_usd)} ` +
+        `(${liq.events} events/${Math.round(liq.window_seconds / 60)}m)`);
+    }
+    const researchAvailable = Object.keys(rc).filter(
+      field => rc[field] && rc[field].status === "available").length;
+    row.title = [...(c.evidence || []).map(e => e.detail), "", ...research].join("\n");
 
     const left = document.createElement("div");
     left.className = "intel-main";
@@ -222,6 +266,14 @@ function renderIntelligence(intel) {
       st.className = "intel-tag warn";
       st.textContent = "STALE";
       right.appendChild(st);
+    }
+    if (Object.keys(rc).length) {
+      const dataTag = document.createElement("span");
+      dataTag.className = "intel-tag " +
+        (researchAvailable === 6 ? "bull" : researchAvailable > 0 ? "warn" : "");
+      dataTag.textContent = `DATA ${researchAvailable}/6`;
+      dataTag.title = research.join("\n") || "Research context unavailable";
+      right.appendChild(dataTag);
     }
     row.appendChild(left);
     row.appendChild(right);

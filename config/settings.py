@@ -137,6 +137,9 @@ MAX_DD_HALT_PCT = -0.15               # halt when peak-to-trough equity drawdown
 # Phase 15 read-only public research context (best-effort, no API keys)
 RESEARCH_CONTEXT_REFRESH_SECONDS = 300
 RESEARCH_CONTEXT_TIMEOUT_SECONDS = 8.0
+LIQUIDATION_WINDOW_SECONDS = 3600
+LIQUIDATION_RECONNECT_SECONDS = 5
+LIQUIDATION_STREAM_URL = "wss://fstream.binance.com/ws/!forceOrder@arr"
 
 for d in (DATA_DIR, MODEL_DIR, LOG_DIR):
     os.makedirs(d, exist_ok=True)

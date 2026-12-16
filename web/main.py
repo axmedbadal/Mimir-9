@@ -25,7 +25,7 @@ from config import settings
 from web.core.engine import MarketEngine, ema, fetch_klines, rsi, BINANCE_SYMBOLS
 from web.core.tracker import PaperTracker
 from intelligence.market_intelligence import build_market_intelligence
-from intelligence.research_context import ResearchContextCache
+from intelligence.research_context import LiquidationTracker, ResearchContextCache
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = BASE_DIR / "templates"
@@ -37,6 +37,19 @@ _RESEARCH_CACHE = ResearchContextCache(
     ttl=getattr(settings, "RESEARCH_CONTEXT_REFRESH_SECONDS", 300),
     timeout=getattr(settings, "RESEARCH_CONTEXT_TIMEOUT_SECONDS", 8.0),
 )
+_LIQUIDATIONS = LiquidationTracker(
+    window_seconds=getattr(settings, "LIQUIDATION_WINDOW_SECONDS", 3600))
+
+
+def _research_context_snapshot():
+    """Merge cached public context with the live rolling liquidation stream."""
+    base = _RESEARCH_CACHE.snapshot()
+    merged = {pair: dict(fields) for pair, fields in base.items()
+              if isinstance(fields, dict)}
+    for pair, fields in _LIQUIDATIONS.snapshot(
+            list(engine.symbols), include_empty=True).items():
+        merged.setdefault(pair, {})["liquidations"] = fields
+    return merged
 
 # latest full state broadcast to clients
 LATEST = {"state": {}, "positions": {}, "metrics": {}, "signals": [], "ts": 0}
@@ -51,7 +64,7 @@ def _intelligence_snapshot():
     return build_market_intelligence(
         dict(engine.state),
         metrics=LATEST.get("metrics") or {},
-        derivatives=_RESEARCH_CACHE.snapshot(),
+        derivatives=_research_context_snapshot(),
     )
 
 
@@ -134,7 +147,7 @@ async def _run_tick():
     # Phase 15 read-only intelligence snapshot (no orders / no strategy changes)
     intelligence = build_market_intelligence(
         state, metrics=metrics, positions=active,
-        derivatives=_RESEARCH_CACHE.snapshot(), previous=_LAST_INTELLIGENCE)
+        derivatives=_research_context_snapshot(), previous=_LAST_INTELLIGENCE)
     _LAST_INTELLIGENCE = intelligence
 
     LATEST = {
@@ -185,11 +198,48 @@ async def research_context_loop():
         await asyncio.sleep(refresh_seconds)
 
 
+async def liquidation_stream_loop():
+    """Consume Binance's public forced-order stream (read-only, no orders)."""
+    try:
+        import websockets
+    except Exception as e:
+        print(f"[main] liquidation stream unavailable: {type(e).__name__} {str(e)[:150]}")
+        return
+
+    url = getattr(settings, "LIQUIDATION_STREAM_URL",
+                  "wss://fstream.binance.com/ws/!forceOrder@arr")
+    base_delay = max(1.0, float(getattr(settings, "LIQUIDATION_RECONNECT_SECONDS", 5)))
+    delay = base_delay
+    while True:
+        try:
+            async with websockets.connect(
+                    url, ping_interval=20, ping_timeout=20, close_timeout=5,
+                    max_queue=1024) as ws:
+                delay = base_delay
+                _LIQUIDATIONS.set_connected(True)
+                try:
+                    async for message in ws:
+                        try:
+                            payload = json.loads(message)
+                        except Exception:
+                            continue
+                        _LIQUIDATIONS.ingest(payload)
+                finally:
+                    _LIQUIDATIONS.set_connected(False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[main] liquidation stream error: {type(e).__name__} {str(e)[:150]}")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60.0)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     tasks = [
         asyncio.create_task(background_loop()),
         asyncio.create_task(research_context_loop()),
+        asyncio.create_task(liquidation_stream_loop()),
     ]
     try:
         yield

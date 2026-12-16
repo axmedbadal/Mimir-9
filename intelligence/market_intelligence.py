@@ -29,9 +29,9 @@ DISCLAIMER = (
     "trading advice."
 )
 
-# Research inputs surfaced by Phase 15. Public derivatives/orderbook context
-# supplies funding_rate/open_interest/orderbook_imbalance when available; the
-# remaining fields stay explicitly unavailable without a verified public source.
+# Research inputs surfaced by Phase 15 from real keyless public sources:
+# Binance derivatives/depth, native chain RPC/explorer APIs, public RSS, and
+# the Binance forced-order stream. Unavailable fields are never fabricated.
 RESEARCH_FIELDS = (
     "funding_rate",
     "open_interest",
@@ -98,7 +98,7 @@ def _research_context(derivatives=None):
         context[field] = {
             "value": value if available else None,
             "status": "available" if available else "unavailable",
-            "source": "derivatives_input" if available else None,
+            "source": "public_research_context" if available else None,
         }
     return context
 
