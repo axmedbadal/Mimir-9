@@ -497,17 +497,17 @@ output. With the master switch off, behavior is identical to the existing system
   **not** walk-forward validated and stays off by default.
 - **Observability:** `BacktestResult.filter_blocked` reports vetoed signal bars per symbol;
   blocked live entries are visible in the signal log and never placed.
-- **Walk-forward validation (real data, 10 folds, net fees; `scripts/run_phase16.py --offline-cache`):**
+- **Walk-forward validation (freshly fetched real data, 10 folds, net fees; `scripts/run_phase16.py`):**
 
   | Metric | Baseline | Phase 16 funding alignment |
   |--------|----------|----------------------------|
-  | trades | 35 | 29 |
-  | total return | +4.49% | +8.66% |
-  | max drawdown | -7.43% | -6.08% |
-  | profit factor | 1.366 | 1.923 |
-  | win rate | 48.57% | 48.28% |
-  | expectancy R | 0.261 | 0.481 |
-  | SQN | 1.02 | 1.62 |
+  | trades | 33 | 29 |
+  | total return | -1.80% | +1.65% |
+  | max drawdown | -7.30% | -5.74% |
+  | profit factor | 0.785 | 1.173 |
+  | win rate | 45.45% | 44.83% |
+  | expectancy R | 0.031 | 0.126 |
+  | SQN | 0.24 | 0.85 |
 
   Because it passed the walk-forward comparison (higher return/PF/expectancy/SQN with lower
   drawdown), the funding-alignment filter is enabled by default (`PHASE16_ENABLED=True`); setting
@@ -619,9 +619,9 @@ artifacts ignored by git.
 - Phase 16 research-conditioned entry vetoes are config-gated and layered on top of the active
   Phase 11/14.2 rules: funding-regime alignment withdraws new LONGs on negative funding and new
   SHORTs on positive funding; exits/stops/sizing/portfolio limits/circuit breakers are unchanged.
-  It is enabled after a walk-forward comparison against baseline on real cached data + real
-  settled Binance funding history (29 vs 35 trades, +8.66% vs +4.49% return, PF 1.923 vs 1.366,
-  max DD -6.08% vs -7.43%); set `PHASE16_ENABLED=False` to restore the exact baseline. Missing
+  It is enabled after a walk-forward comparison against baseline on fresh real data + real
+  settled Binance funding history (29 vs 33 trades, +1.65% vs -1.80% return, PF 1.173 vs 0.785,
+  max DD -5.74% vs -7.30%); set `PHASE16_ENABLED=False` to restore the exact baseline. Missing
   funding data fails open. The live-only liquidation-cascade veto is disabled by default because
   no keyless historical liquidation tape exists to validate it.
 - Tests use temporary SQLite databases and avoid network calls; cached data under `data/` may be

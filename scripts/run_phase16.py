@@ -91,9 +91,11 @@ def main():
                   f"{PHASE16_CFG['funding_long_min']:+.6f}, SHORT requires funding <= "
                   f"{PHASE16_CFG['funding_short_max']:+.6f} (per 8h)[/]")
 
+    # Baseline must be the exact Phase 11/14.2 strategy even when the
+    # Phase 16 settings defaults are enabled.
     base_res = WalkForwardBacktest(
         symbols=settings.SYMBOLS, data_cache=True, fee_rate=settings.FEE_RATE,
-        exit_cfg=EXIT_CFG,
+        exit_cfg=EXIT_CFG, research_filter={"enabled": False},
     ).run(progress=lambda m: console.print(f"[dim]baseline  {m}[/]"))
     base_m = _report("BASELINE (Phase 11/14.2)", base_res)
 
