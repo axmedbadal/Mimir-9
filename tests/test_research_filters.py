@@ -186,3 +186,106 @@ def test_paper_trader_tick_applies_phase16_guard(monkeypatch):
     t._research_ctx = {sym: {"funding_rate": 0.0001}}
     t.tick()
     assert opened == [(sym, 1)]
+
+
+def test_backtest_engine_applies_phase16_funding_veto(monkeypatch):
+    import backtest.engine as eng
+
+    sym = "SOL/USDT"
+    idx = pd.date_range("2026-01-01", periods=6, freq="5min", tz="UTC")
+    frame = pd.DataFrame({
+        "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+        "volume": 1e9,
+    }, index=idx)
+
+    def fake_compute(df_slice, macro):
+        out = df_slice.copy()
+        out["f_macro_atr14"] = 1.0
+        out["f_sl_atr_mult"] = 2.0
+        out["f_daily_regime"] = 1.0
+        return out
+
+    def fake_signals(df_features, regime_series=None):
+        return pd.DataFrame({"signal": [1] * len(df_features)},
+                            index=df_features.index)
+
+    monkeypatch.setattr(eng, "compute_feature_matrix", fake_compute)
+    monkeypatch.setattr(eng, "generate_signals", fake_signals)
+    exit_cfg = {
+        "sl_atr": 2.0, "be_atr": 2.0, "trail_atr": 2.0,
+        "time_stop": None, "atr_col": "f_macro_atr14",
+        "regime_col": "f_daily_regime",
+    }
+
+    def run_with(filter_cfg, funding):
+        bt = eng.WalkForwardBacktest(
+            symbols=[sym], capital=100_000.0, fee_rate=0.001,
+            exit_cfg=exit_cfg, train_candles=2, test_candles=4,
+            step_candles=4, research_filter=filter_cfg,
+            funding_data=funding, data_cache=False)
+        bt._load = lambda: {sym: {"df": frame, "macro": frame}}
+        return bt.run()
+
+    negative = pd.Series(-0.0001, index=idx)
+    positive = pd.Series(0.0001, index=idx)
+    disabled = {"enabled": False}
+
+    # Negative funding vetoes the LONG candidate: no trade, 4 signal bars blocked.
+    res_blocked = run_with({"enabled": True, "funding_enabled": True}, {sym: negative})
+    assert res_blocked.trades == []
+    assert res_blocked.filter_blocked[sym] == 4
+    # Positive funding aligns with LONG: trade allowed.
+    res_allowed = run_with({"enabled": True, "funding_enabled": True}, {sym: positive})
+    assert len(res_allowed.trades) == 1
+    assert res_allowed.filter_blocked[sym] == 0
+    # Master switch OFF restores baseline regardless of negative funding.
+    res_off = run_with(disabled, {sym: negative})
+    assert len(res_off.trades) == 1
+    # Missing funding data fails OPEN (keeps baseline trade).
+    res_missing = run_with({"enabled": True, "funding_enabled": True}, {sym: None})
+    assert len(res_missing.trades) == 1
+
+
+def test_web_tick_applies_phase16_guard_without_side_effects(monkeypatch):
+    import asyncio
+    import os
+    import tempfile
+    import time
+    import web.core.tracker as tr
+    from intelligence.research_context import ResearchContextCache
+
+    db_path = os.path.join(tempfile.mkdtemp(), "p16web.db")
+    monkeypatch.setattr(tr, "DB_PATH", db_path)
+    import web.main as m
+
+    monkeypatch.setattr(m, "tracker", tr.PaperTracker(db_path=db_path))
+    monkeypatch.setattr(m.engine, "refresh", lambda: None)
+    monkeypatch.setattr(m, "TRADE_SIGNALS", [])
+    monkeypatch.setattr(m, "_FILTER_LOG", {})
+    monkeypatch.setattr(m, "_LAST_INTELLIGENCE", None)
+    monkeypatch.setattr(settings, "PHASE16_ENABLED", True)
+    monkeypatch.setattr(settings, "PHASE16_FUNDING_FILTER_ENABLED", True)
+    monkeypatch.setattr(settings, "PHASE16_LIQUIDATION_FILTER_ENABLED", False)
+
+    ctx = {"funding_rate": -0.0001}
+    cache = ResearchContextCache(fetcher=lambda pairs, timeout=0: {
+        "SOL": dict(ctx)})
+    cache.refresh(["SOL"])
+    monkeypatch.setattr(m, "_RESEARCH_CACHE", cache)
+    m.engine.state["SOL"] = {
+        "regime": "BULL", "daily_close": 110.0, "daily_ema20": 100.0,
+        "daily_atr14": 5.0, "daily_dist_atr": 2.0, "high_vol": False,
+        "sl_atr_mult": 1.5, "exec_rsi_long": 35, "exec_rsi_short": 65,
+        "close": 100.5, "open": 100.0, "high": 101.0, "low": 99.0,
+        "rsi_5m": 30.0, "ema20_5m": 100.0, "ema_dist_pct": 0.5,
+        "signal": 1, "signal_reason": "BULL trigger", "updated": time.time(),
+    }
+
+    asyncio.run(m._run_tick())
+    assert "SOL" not in m.tracker.positions
+    assert any("BLOCKED (Phase 16)" in line for line in m.TRADE_SIGNALS)
+
+    ctx["funding_rate"] = 0.0001
+    cache.refresh(["SOL"])
+    asyncio.run(m._run_tick())
+    assert "SOL" in m.tracker.positions
