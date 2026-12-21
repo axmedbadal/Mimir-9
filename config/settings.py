@@ -141,6 +141,11 @@ LIQUIDATION_WINDOW_SECONDS = 3600
 LIQUIDATION_RECONNECT_SECONDS = 5
 LIQUIDATION_STREAM_URL = "wss://fstream.binance.com/ws/!forceOrder@arr"
 
+# Live market-data freshness (Phase A hardening): successful refreshes only
+# advance updated/last_market_data_at; failures mark data stale and block entries.
+MARKET_DATA_STALE_SECONDS = 60
+MARKET_DATA_MAX_BAR_AGE_SECONDS = 900
+
 # ---------------------------------------------------------------------------
 # Phase 16: research-conditioned risk filters (entry vetoes only, config-gated)
 # ---------------------------------------------------------------------------

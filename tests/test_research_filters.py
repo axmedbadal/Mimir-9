@@ -1,5 +1,6 @@
 """Phase 16 research-conditioned entry filter tests (no real network)."""
 
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -168,22 +169,37 @@ def test_paper_trader_tick_applies_phase16_guard(monkeypatch):
     t = pt.PaperTrader(symbols=["SOL/USDT"], position_usd=10.0)
     sym = "SOL/USDT"
     t._last_daily_refresh = 1e12
+    t._daily_stale[sym] = False
     t._refresh_research_context = lambda: None
     t._trigger = lambda s: (1, "LONG trigger")
     opened = []
     t._open = lambda s, side: opened.append((s, side))
     t._mark_equity = lambda prices: None
     t._circuit_breaker = lambda: None
-    t.scan_5m = lambda s: t.scan.__setitem__(
-        s, {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0})
+    bar = {"t": 1_700_000_100}
 
+    def fake_scan(s):
+        t.scan[s] = {"open": 100.0, "high": 101.0, "low": 99.0,
+                     "close": 100.0, "current_price": 100.0,
+                     "bar_open_time": bar["t"]}
+        t._scan_stale[s] = False
+        t._last_market_data_at[s] = time.time()
+
+    t.scan_5m = fake_scan
     t._research_ctx = {sym: {"funding_rate": -0.0001}}
     t.tick()
     assert opened == []
     assert any("BLOCKED (Phase 16)" in line for line in t.alerts)
 
+    # The blocked bar is deduped: aligned funding on the same closed bar does
+    # not retry the entry attempt.
     t.alerts.clear()
     t._research_ctx = {sym: {"funding_rate": 0.0001}}
+    t.tick()
+    assert opened == []
+
+    # A new closed 5m bar gets a fresh attempt and opens.
+    bar["t"] += 300
     t.tick()
     assert opened == [(sym, 1)]
 
@@ -276,16 +292,27 @@ def test_web_tick_applies_phase16_guard_without_side_effects(monkeypatch):
         "regime": "BULL", "daily_close": 110.0, "daily_ema20": 100.0,
         "daily_atr14": 5.0, "daily_dist_atr": 2.0, "high_vol": False,
         "sl_atr_mult": 1.5, "exec_rsi_long": 35, "exec_rsi_short": 65,
-        "close": 100.5, "open": 100.0, "high": 101.0, "low": 99.0,
+        "close": 100.5, "current_price": 100.5,
+        "open": 100.0, "high": 101.0, "low": 99.0, "bar_close": 100.2,
+        "bar_open_time": 1_700_000_100, "bar_close_time": 1_700_000_400,
         "rsi_5m": 30.0, "ema20_5m": 100.0, "ema_dist_pct": 0.5,
-        "signal": 1, "signal_reason": "BULL trigger", "updated": time.time(),
+        "signal": 1, "signal_reason": "BULL trigger",
+        "stale": False, "daily_stale": False,
+        "last_market_data_at": time.time(), "updated": time.time(),
     }
 
     asyncio.run(m._run_tick())
     assert "SOL" not in m.tracker.positions
     assert any("BLOCKED (Phase 16)" in line for line in m.TRADE_SIGNALS)
 
+    # Blocked closed bar is deduped: same bar + new funding does not retry.
     ctx["funding_rate"] = 0.0001
     cache.refresh(["SOL"])
+    asyncio.run(m._run_tick())
+    assert "SOL" not in m.tracker.positions
+
+    # Next closed 5m bar gets a fresh attempt and opens.
+    m.engine.state["SOL"]["bar_open_time"] += 300
+    m.engine.state["SOL"]["last_market_data_at"] = time.time()
     asyncio.run(m._run_tick())
     assert "SOL" in m.tracker.positions

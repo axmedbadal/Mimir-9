@@ -9,8 +9,10 @@ regime flips, then the final leg P&L is realised.
 Accounting mirrors the backtest assumptions:
   * entry and exit taker fees (``settings.FEE_RATE`` per side)
   * adverse slippage on every fill (``settings.PAPER_SLIPPAGE_RATE``)
-  * stops/targets detected on the 5M bar high/low, conservative on gaps and
-    when a bar touches both the stop and the target in the same candle.
+  * live tick-based stops/targets evaluate ONLY the fresh current price
+    (never a historical bar's open/high/low) so a 5-second snapshot cannot
+    repeatedly replay an old candle's wick.  Closed-bar simulation lives in
+    the backtest, not in this live tick loop.
 
 Open positions, closed/partial trade history and runtime meta state
 (peak equity, UTC day-start equity, halt flags, flip cooldowns) are persisted
@@ -25,6 +27,7 @@ import time
 from datetime import datetime, timezone
 
 import numpy as np
+import pandas as pd
 
 from web.core.engine import fetch_klines, BINANCE_SYMBOLS
 
@@ -151,6 +154,8 @@ class PaperTracker:
         self._load_meta()
         self._load_trade_history()
         self._load_flip_cooldowns()
+        self._entry_bars = {}     # sym -> set((bar_open_time, side))
+        self._correlation_returns = {}
 
     # ------------------------------------------------------------- schema
     def _migrate_schema(self):
@@ -356,69 +361,146 @@ class PaperTracker:
             self._save_meta()
 
     # ------------------------------------------------------------- positions
-    def _correlated(self, sym):
-        """True if opening ``sym`` would sit above CORRELATION_VETO_THRESHOLD
-        vs any currently open position, measured on the rolling CORR_RETURN_WINDOW
-        5m log-returns (causal, live klines). Requires >=10 overlapping returns.
+    def _fetch_log_returns(self, sym, window=None):
+        """Fetch CLOSED 5m log-returns for one symbol indexed by UTC timestamp.
 
-        Fail-closed: any fetch/correlation error refuses the entry, so an outage
-        can never silently open a correlated pair."""
-        if not self.positions:
+        Network I/O only: callers MUST invoke this outside ``self._lock``.
+        Raises on fetch failure so entry correlation can fail closed.
+        """
+        window = int(window or CORR_RETURN_WINDOW)
+        from web.core.engine import closed_bars_only
+
+        df = fetch_klines(BINANCE_SYMBOLS[sym], "5m", window + 6)
+        df = closed_bars_only(df, "5m")
+        if df is None or len(df) < 2:
+            return None
+        ts = pd.to_datetime(df["ts"].astype("int64"), unit="ms", utc=True)
+        close = pd.Series(df["close"].to_numpy(dtype=float), index=ts, dtype=float)
+        ret = (np.log(close).replace([np.inf, -np.inf], np.nan)
+               .dropna().tail(window))
+        return ret
+
+    @staticmethod
+    def _aligned_corr(cand_ret, other_ret):
+        """Pearson correlation on timestamp-aligned returns (>=10 overlap)."""
+        if cand_ret is None or other_ret is None:
+            return None
+        joined = pd.concat(
+            [cand_ret.rename("cand"), other_ret.rename("other")],
+            axis=1, join="inner").dropna()
+        if len(joined) < 10:
+            return None
+        c = float(joined["cand"].corr(joined["other"]))
+        return c if np.isfinite(c) else None
+
+    @staticmethod
+    def _correlation_veto(sym, side, other_sides, returns):
+        """Side-aware same-direction correlated-exposure veto (pure)."""
+        for other, other_side in (other_sides or {}).items():
+            if other == sym:
+                continue
+            c = PaperTracker._aligned_corr(
+                (returns or {}).get(sym), (returns or {}).get(other))
+            if c is not None and c * side * other_side > CORRELATION_VETO_THRESHOLD:
+                return True
+        return False
+
+    def claim_entry_bar(self, sym, side, bar_open_time):
+        """Reserve one entry attempt per (symbol, closed bar, direction).
+
+        Signals carry an immutable closed-bar ``bar_open_time``; repeated
+        5-second ticks while that bar remains the latest closed bar return
+        False here instead of placing duplicate entries/order attempts.
+        """
+        if side not in (1, -1) or bar_open_time is None:
             return False
         try:
-            cand = fetch_klines(BINANCE_SYMBOLS[sym], "5m", CORR_RETURN_WINDOW + 1)
-            cand_ret = np.log(cand["close"]).diff().dropna().tail(CORR_RETURN_WINDOW)
-            for other in self.positions:
-                o = fetch_klines(BINANCE_SYMBOLS[other], "5m", CORR_RETURN_WINDOW + 1)
-                o_ret = np.log(o["close"]).diff().dropna().tail(CORR_RETURN_WINDOW)
-                m = min(len(cand_ret), len(o_ret))
-                if m < 10:
-                    continue
-                c = float(cand_ret.tail(m).corr(o_ret.tail(m)))
-                if np.isfinite(c) and c > CORRELATION_VETO_THRESHOLD:
-                    return True
+            key = (int(bar_open_time), int(side))
+        except (TypeError, ValueError):
             return False
-        except Exception as e:
-            print(f"[tracker] correlation veto error ({sym}): {type(e).__name__} {str(e)[:80]}")
+        with self._lock:
+            seen = self._entry_bars.setdefault(sym, set())
+            if key in seen:
+                return False
+            seen.add(key)
+            if len(seen) > 64:
+                self._entry_bars[sym] = set(sorted(seen)[-32:])
             return True
 
-    def open_position(self, sym, side, entry, daily_atr, sl_mult=None):
+    def open_position(self, sym, side, entry, daily_atr, sl_mult=None,
+                      bar_open_time=None, returns=None):
         """Open a paper position sized to POSITION_USD notional (100% size).
 
         Entry is filled with adverse slippage. Refuses to open if:
           * the session is halted (circuit breaker / max drawdown)
           * the symbol is in the 1h regime-flip cooldown
           * MAX_CONCURRENT_POSITIONS positions are already open
-          * the candidate is correlated (> threshold) with an open position
+          * the candidate is side-aware correlated (> threshold) with an open position
+
+        Correlation/market data is fetched OUTSIDE ``self._lock``; the lock is
+        held only for short in-memory checks/persistence.  State is revalidated
+        after the fetch so concurrent opens cannot bypass the limits.
         """
-        with self._lock:
-            if self.halted:
-                return None
-            if sym in self.positions:
-                return None
-            if self.in_flip_cooldown(sym):
-                return None
-            if len(self.positions) >= MAX_CONCURRENT_POSITIONS:
-                return None
-            if self._correlated(sym):
-                print(f"[tracker] correlation veto: skip {sym} entry")
-                return None
-            entry_px = float(entry) * (1.0 + int(side) * SLIPPAGE_RATE)
-            qty = self.position_usd / entry_px
-            sl_mult = sl_mult or SL_DAILY_ATR
-            atr_band = sl_mult * daily_atr
-            sl = entry_px - atr_band if side == 1 else entry_px + atr_band
-            target = entry_px + atr_band if side == 1 else entry_px - atr_band
-            pos = {
-                "symbol": sym, "side": side, "entry": entry_px, "qty": qty,
-                "size": self.position_usd, "sl": sl, "target": target,
-                "daily_atr": daily_atr, "opened": time.time(),
-                "status": "open", "partial_pnl": 0.0,
-                "remaining_qty": qty, "remaining_size": self.position_usd,
-            }
-            self.positions[sym] = pos
-            self._upsert_open(pos)
-            return pos
+        if side not in (1, -1):
+            return None
+        for _ in range(3):
+            with self._lock:
+                if self.halted:
+                    return None
+                if sym in self.positions:
+                    return None
+                if self.in_flip_cooldown(sym):
+                    return None
+                if len(self.positions) >= MAX_CONCURRENT_POSITIONS:
+                    return None
+                other_sides = {o: int(p["side"]) for o, p in self.positions.items()
+                               if o != sym}
+
+            if other_sides:
+                supplied = returns or {}
+                needed = {sym} | set(other_sides)
+                if not all(supplied.get(k) is not None for k in needed):
+                    fetched = dict(supplied)
+                    try:
+                        for k in needed:
+                            if fetched.get(k) is None:
+                                fetched[k] = self._fetch_log_returns(k)
+                    except Exception as e:
+                        print(f"[tracker] correlation veto error ({sym}): "
+                              f"{type(e).__name__} {str(e)[:80]}")
+                        return None
+                    returns = fetched
+                if self._correlation_veto(sym, side, other_sides, returns):
+                    print(f"[tracker] correlation veto: skip {sym} entry")
+                    return None
+
+            with self._lock:
+                if self.halted or sym in self.positions or self.in_flip_cooldown(sym):
+                    return None
+                if len(self.positions) >= MAX_CONCURRENT_POSITIONS:
+                    return None
+                current_other_sides = {o: int(p["side"]) for o, p in self.positions.items()
+                                       if o != sym}
+                if current_other_sides != other_sides:
+                    continue
+                entry_px = float(entry) * (1.0 + int(side) * SLIPPAGE_RATE)
+                qty = self.position_usd / entry_px
+                sl_mult = sl_mult or SL_DAILY_ATR
+                atr_band = sl_mult * daily_atr
+                sl = entry_px - atr_band if side == 1 else entry_px + atr_band
+                target = entry_px + atr_band if side == 1 else entry_px - atr_band
+                pos = {
+                    "symbol": sym, "side": side, "entry": entry_px, "qty": qty,
+                    "size": self.position_usd, "sl": sl, "target": target,
+                    "daily_atr": daily_atr, "opened": time.time(),
+                    "entry_bar_open_time": bar_open_time,
+                    "status": "open", "partial_pnl": 0.0,
+                    "remaining_qty": qty, "remaining_size": self.position_usd,
+                }
+                self.positions[sym] = pos
+                self._upsert_open(pos)
+                return pos
+        return None
 
     def _unrealized(self, sym, price):
         pos = self.positions.get(sym)
@@ -438,13 +520,16 @@ class PaperTracker:
         """List of currently open positions for the frontend.
 
         Each entry: pair, side (LONG/SHORT), entry, current_price,
-        unrealized_pnl (USDT) and stop loss. Unrealized uses the latest
-        live close from the engine state, inverted for SHORTs.
+        unrealized_pnl (USDT) and stop loss. Unrealized uses the fresh live
+        current price from the engine state, inverted for SHORTs.
         """
         with self._lock:
             rows = []
             for sym, pos in self.positions.items():
-                px = state.get(sym, {}).get("close")
+                st = state.get(sym, {})
+                if st.get("stale"):
+                    continue
+                px = st.get("current_price")
                 if px is None:
                     continue
                 upnl = round(self._unrealized(sym, px), 2)
@@ -466,13 +551,15 @@ class PaperTracker:
     def manage(self, state):
         """Called every tick with the engine state dict (per symbol).
 
-        Exit logic per phase:
-          1. STOP LOSS checked FIRST on the bar's low/high. Gaps fill at the
-             bar open (conservative); if a bar touches both stop and target,
-             the stop is assumed to have been hit first.
-          2. FIRST TARGET: 50% partial close when high >= target (LONG) /
-             low <= target (SHORT). Profit banked, SL -> entry.
-          3. REGIME FLIP: the remaining 50% closes when the daily regime flips.
+        Tick-based risk exits evaluate ONLY the fresh live ``current_price``
+        (never historical bar open/high/low):
+          1. STOP LOSS: LONG closes when current_price <= sl, SHORT when >= sl.
+             Fill is at current_price (adverse exit slippage applied in _leg_pnl).
+          2. FIRST TARGET: 50% partial close when current_price crosses target;
+             profit banked, SL -> entry.
+          3. REGIME FLIP: the remaining 50% closes on the locked daily regime flip.
+        Symbols marked stale or lacking a finite current_price are skipped
+        (no exits can be priced during a data outage).
 
         Open positions are still managed when the session is halted (the
         breaker only blocks NEW entries).
@@ -486,48 +573,41 @@ class PaperTracker:
             partials = []
             for sym in list(self.positions.keys()):
                 st = state.get(sym)
-                if not st or st.get("close") is None:
+                if not st or st.get("stale"):
                     continue
-                close_px = float(st["close"])
-                open_px = st.get("open")
-                high = st.get("high")
-                low = st.get("low")
-                if open_px is None or high is None or low is None:
-                    open_px = high = low = close_px
-                else:
-                    open_px, high, low = float(open_px), float(high), float(low)
+                px_raw = st.get("current_price")
+                try:
+                    close_px = float(px_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not np.isfinite(close_px) or close_px <= 0:
+                    continue
                 pos = self.positions[sym]
                 reg = st.get("regime")
                 side = pos["side"]
                 sl = pos["sl"]
 
-                # 1. STOP LOSS first (always checked, even when halted)
-                if side == 1:
-                    sl_hit = low <= sl
-                    sl_fill = min(open_px, sl)
-                else:
-                    sl_hit = high >= sl
-                    sl_fill = max(open_px, sl)
+                # 1. STOP LOSS on live current price only
+                sl_hit = ((side == 1 and close_px <= sl)
+                          or (side == -1 and close_px >= sl))
                 if sl_hit:
                     reason = "STOP LOSS"
-                    pnl = self._close(sym, sl_fill, reason, fill=sl_fill)
-                    closures.append((sym, side, reason, pnl, sl_fill))
+                    pnl = self._close(sym, close_px, reason)
+                    closures.append((sym, side, reason, pnl, close_px))
                     continue
 
-                # 2. FIRST TARGET -> bank 50%, stop to breakeven
+                # 2. FIRST TARGET -> bank 50%, stop to breakeven (current price)
                 if pos.get("status") == "open":
                     target = pos.get("target")
                     if target is not None:
-                        if side == 1:
-                            target_hit = high >= target
-                        else:
-                            target_hit = low <= target
+                        target_hit = ((side == 1 and close_px >= target)
+                                      or (side == -1 and close_px <= target))
                         if target_hit:
-                            pnl = self._partial_close(sym, target, pos)
-                            partials.append((sym, side, pnl, target))
-                            continue   # runner managed from next bar onwards
+                            pnl = self._partial_close(sym, close_px, pos)
+                            partials.append((sym, side, pnl, close_px))
+                            continue   # runner managed from next tick onwards
 
-                # 3. REGIME FLIP
+                # 3. REGIME FLIP (locked daily regime state change)
                 flip = (side == 1 and reg == "BEAR") or \
                        (side == -1 and reg == "BULL")
                 if flip:
@@ -609,9 +689,12 @@ class PaperTracker:
         """Mark-to-market equity = start balance + realized + open unrealized."""
         open_pnl = 0.0
         for sym in self.positions:
-            px = state.get(sym, {}).get("close")
-            if px:
-                open_pnl += self._unrealized(sym, px)
+            st = state.get(sym, {})
+            px = st.get("current_price")
+            if px is None:
+                px = st.get("close")
+            if px is not None and np.isfinite(float(px)):
+                open_pnl += self._unrealized(sym, float(px))
         return self.start_balance + self.realized + open_pnl
 
     def metrics(self, state):

@@ -113,23 +113,35 @@ async def _run_tick():
         blocked = []
         filter_ctx = (_research_context_snapshot()
                       if getattr(settings, "PHASE16_ENABLED", False) else {})
-        # paper trading: open on fresh signals, manage SL / regime-flip exits
+        # paper trading: open on fresh CLOSED-bar signals, manage tick stops/targets
+        fresh_now = time.time()
         for sym, st in state.items():
             if sym in tracker.positions:
                 continue
-            if st.get("signal") != 0 and st.get("close") is not None:
-                # Phase 16 entry vetoes (no-op when PHASE16_ENABLED is False)
-                allowed, reason = evaluate_entry_filters(
-                    sym, st["signal"], filter_ctx.get(sym, {}))
-                if not allowed:
-                    blocked.append((sym, st["signal"], reason))
-                    continue
-                sl_mult = st.get("sl_atr_mult")
-                pos = tracker.open_position(sym, st["signal"], st["close"],
-                                            st["daily_atr14"] or st["close"] * 0.03,
-                                            sl_mult=sl_mult)
-                if pos:
-                    opened.append((sym, st, pos))
+            side = st.get("signal")
+            if side not in (1, -1):
+                continue
+            px = st.get("current_price")
+            bar_open_time = st.get("bar_open_time")
+            if (px is None or bar_open_time is None or st.get("stale")
+                    or st.get("daily_stale")
+                    or engine.is_market_data_stale(sym, now=fresh_now)):
+                continue
+            if not tracker.claim_entry_bar(sym, side, bar_open_time):
+                continue
+            # Phase 16 entry vetoes (no-op when PHASE16_ENABLED is False)
+            allowed, reason = evaluate_entry_filters(
+                sym, side, filter_ctx.get(sym, {}))
+            if not allowed:
+                blocked.append((sym, side, reason))
+                continue
+            sl_mult = st.get("sl_atr_mult")
+            daily_atr = st.get("daily_atr14") or px * 0.03
+            pos = tracker.open_position(sym, side, px, daily_atr,
+                                        sl_mult=sl_mult,
+                                        bar_open_time=bar_open_time)
+            if pos:
+                opened.append((sym, st, pos))
         closures, partials = tracker.manage(state)
         metrics = tracker.metrics(state)
         active = tracker.active_positions(state)
@@ -339,10 +351,12 @@ async def api_partial(symbol: str):
         return {"ok": False, "error": "no open position for " + sym}
     if pos.get("status") != "open":
         return {"ok": False, "error": f"{sym} already partial or closed"}
+    if engine.is_market_data_stale(sym):
+        return {"ok": False, "error": f"stale market data for {sym}"}
     st = engine.state.get(sym)
-    if not st or st.get("close") is None:
+    px = st.get("current_price") if st else None
+    if px is None:
         return {"ok": False, "error": f"no live price for {sym}"}
-    px = st["close"]
     pnl = tracker._partial_close(sym, px, pos)
     tag = "LONG" if pos["side"] == 1 else "SHORT"
     stamp = time.strftime("%H:%M:%S")
@@ -364,10 +378,12 @@ async def api_close(symbol: str):
     pos = tracker.positions.get(sym)
     if not pos:
         return {"ok": False, "error": "no open position for " + sym}
+    if engine.is_market_data_stale(sym):
+        return {"ok": False, "error": f"stale market data for {sym}"}
     st = engine.state.get(sym)
-    if not st or st.get("close") is None:
+    px = st.get("current_price") if st else None
+    if px is None:
         return {"ok": False, "error": f"no live price for {sym}"}
-    px = st["close"]
     tag = "LONG" if pos["side"] == 1 else "SHORT"
     pnl = tracker._close(sym, px, "MANUAL CLOSE")
     stamp = time.strftime("%H:%M:%S")

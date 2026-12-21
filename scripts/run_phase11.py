@@ -28,6 +28,10 @@ from backtest.engine import WalkForwardBacktest
 
 console = Console()
 
+# Phase 11 baseline must be genuinely raw: explicitly disable config-gated
+# Phase 16 entry filters even if settings.PHASE16_ENABLED defaults to True.
+BASELINE_FILTER = {"enabled": False}
+
 EXIT_CFG = {
     "sl_atr": settings.PAPER_SL_DAILY_ATR,      # base SL = 1.5x DAILY ATR
     "sl_atr_col": "f_sl_atr_mult",              # vol-conditioned multiplier column
@@ -70,7 +74,8 @@ def _report(name, result):
 def _run(fee_rate, label, smoke=False):
     console.print(f"[dim]running: {label} (fee={fee_rate})...[/]")
     kwargs = dict(symbols=settings.SYMBOLS, data_cache=True,
-                  fee_rate=fee_rate, exit_cfg=EXIT_CFG)
+                  fee_rate=fee_rate, exit_cfg=EXIT_CFG,
+                  research_filter=dict(BASELINE_FILTER))
     if smoke:
         # single short fold: train 2000 bars, test 500 bars, step > dataset so
         # exactly one fold is produced (constructor args, not settings mutation)

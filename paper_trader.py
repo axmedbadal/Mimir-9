@@ -117,6 +117,9 @@ class PaperTrader:
         self.scan = {}             # symbol -> dict(open, high, low, close, rsi, ema20, ema_dist_pct)
         self.alerts = []           # rolling alert log (newest last)
         self._daily_stale = {}     # symbol -> True when the latest refresh failed
+        self._scan_stale = {s: True for s in self.symbols}
+        self._last_market_data_at = {s: None for s in self.symbols}
+        self._entry_bars = {}      # sym -> set((bar_open_time, side))
         self._sl_mult = {s: settings.PAPER_SL_DAILY_ATR for s in self.symbols}
         self._rsi_long = {s: settings.EXEC_RSI_LONG for s in self.symbols}
         self._rsi_short = {s: settings.EXEC_RSI_SHORT for s in self.symbols}
@@ -158,6 +161,32 @@ class PaperTrader:
                 ctx = {}
             if ctx:
                 self._research_ctx[sym] = ctx
+    def _market_is_stale(self, sym, now=None):
+        if self._scan_stale.get(sym, True):
+            return True
+        ts = self._last_market_data_at.get(sym)
+        if ts is None:
+            return True
+        now = time.time() if now is None else float(now)
+        max_age = float(getattr(settings, "MARKET_DATA_STALE_SECONDS", 60))
+        return (now - float(ts)) > max_age
+
+    def _claim_entry_bar(self, sym, side, bar_open_time):
+        """One entry attempt per (symbol, closed 5m bar, direction)."""
+        if side not in (1, -1) or bar_open_time is None:
+            return False
+        try:
+            key = (int(bar_open_time), int(side))
+        except (TypeError, ValueError):
+            return False
+        seen = self._entry_bars.setdefault(sym, set())
+        if key in seen:
+            return False
+        seen.add(key)
+        if len(seen) > 64:
+            self._entry_bars[sym] = set(sorted(seen)[-32:])
+        return True
+
     def _now(self):
         return datetime.now().strftime("%H:%M:%S")
 
@@ -201,8 +230,9 @@ class PaperTrader:
         refreshed = False
         for sym in self.symbols:
             try:
-                daily = _candles(self.ex, self.data_symbol[sym], "1d", limit=60)
-                closed = daily.iloc[:-1]                # drop the unclosed forming candle
+                raw_daily = _candles(self.ex, self.data_symbol[sym], "1d", limit=61)
+                cutoff = pd.Timestamp(time.time(), unit="s", tz="UTC") - pd.Timedelta(days=1)
+                closed = raw_daily[raw_daily.index <= cutoff]
                 if len(closed) < settings.DAILY_EMA:
                     raise RuntimeError("not enough closed daily candles")
                 close = closed["close"]
@@ -242,25 +272,46 @@ class PaperTrader:
 
     # ------------------------------------------------------------ 5M scanner
     def scan_5m(self, sym):
-        candle = _candles(self.ex, self.data_symbol[sym], "5m", limit=100)
-        close = candle["close"]
+        """Scan CLOSED 5m bars only; expose forming close as current_price."""
+        raw = _candles(self.ex, self.data_symbol[sym], "5m", limit=101)
+        now = time.time()
+        cutoff = pd.Timestamp(now, unit="s", tz="UTC") - pd.Timedelta(minutes=5)
+        closed = raw[raw.index <= cutoff]
+        if len(closed) < max(settings.RSI_PERIOD, settings.EXEC_EMA) + 2:
+            raise RuntimeError("not enough closed 5m candles")
+        last = closed.iloc[-1]
+        last_open_ms = int(closed.index[-1].timestamp() * 1000)
+        last_close_ms = last_open_ms + 300_000
+        max_age = float(getattr(settings, "MARKET_DATA_MAX_BAR_AGE_SECONDS", 900))
+        if (now * 1000 - last_close_ms) / 1000.0 > max_age:
+            raise RuntimeError("stale closed 5m bar")
+        current_price = float(raw["close"].iloc[-1])
+        if not np.isfinite(current_price) or current_price <= 0:
+            raise RuntimeError("invalid live price")
+        close = closed["close"]
         rsi14 = rsi(close, settings.RSI_PERIOD).iloc[-1]
         ema20_5m = ema(close, settings.EXEC_EMA).iloc[-1]
-        last_close = float(close.iloc[-1])
+        bar_close = float(last["close"])
         self.scan[sym] = {
-            "open": float(candle["open"].iloc[-1]),
-            "high": float(candle["high"].iloc[-1]),
-            "low": float(candle["low"].iloc[-1]),
-            "close": last_close,
+            "open": float(last["open"]),
+            "high": float(last["high"]),
+            "low": float(last["low"]),
+            "close": bar_close,
+            "current_price": current_price,
             "rsi": float(rsi14),
             "ema20": float(ema20_5m),
-            "ema_dist_pct": (last_close / ema20_5m - 1.0) * 100.0 if ema20_5m else 0.0,
+            "ema_dist_pct": (bar_close / float(ema20_5m) - 1.0) * 100.0 if ema20_5m else 0.0,
+            "bar_open_time": int(closed.index[-1].timestamp()),
+            "updated": now,
         }
+        self._scan_stale[sym] = False
+        self._last_market_data_at[sym] = now
 
     def _trigger(self, sym):
         s = self.scan.get(sym)
         regime = self.regimes.get(sym)
-        if not s or not regime or self._daily_stale.get(sym):
+        if (not s or not regime or self._daily_stale.get(sym)
+                or self._market_is_stale(sym)):
             return 0, ""
         rsi14 = s["rsi"]
         ema20_5m = s["ema20"]
@@ -280,7 +331,11 @@ class PaperTrader:
     def _open(self, sym, side):
         if sym in self.positions or self.halted:
             return
-        px_signal = float(self.scan[sym]["close"])
+        px_signal = self.scan.get(sym, {}).get("current_price")
+        if px_signal is None or not np.isfinite(float(px_signal)) or float(px_signal) <= 0:
+            self._log(f"entry skipped {sym}: no fresh current_price")
+            return
+        px_signal = float(px_signal)
         daily_atr = float(self.daily_atr.get(sym, px_signal * 0.03))
         sl_dist = float(self._sl_mult.get(sym, settings.PAPER_SL_DAILY_ATR)) * daily_atr
         px = px_signal
@@ -328,6 +383,7 @@ class PaperTrader:
         self.positions[sym] = {
             "side": side, "qty": qty, "entry": px, "sl": sl_price,
             "daily_atr": daily_atr,
+            "entry_bar_open_time": self.scan.get(sym, {}).get("bar_open_time"),
             "ts": self._now(), "order_id": order_id, "sl_order_id": sl_order_id,
         }
         self._log(f"{sym.split('/')[0]} {'LONG' if side == 1 else 'SHORT'} EXECUTED @ ${px:.4f} "
@@ -337,8 +393,15 @@ class PaperTrader:
         pos = self.positions.get(sym)
         if not pos:
             return
-        px = float(fill_price if fill_price is not None
-                   else self.scan.get(sym, {}).get("close", pos["entry"]))
+        src = self.scan.get(sym, {})
+        if fill_price is not None:
+            px = float(fill_price)
+        else:
+            live = src.get("current_price")
+            if live is None or not np.isfinite(float(live)) or float(live) <= 0:
+                self._log(f"close skipped {sym}: no fresh current_price")
+                return
+            px = float(live)
         if self.live:
             futsym = self.order_symbol[sym]
             try:
@@ -378,15 +441,18 @@ class PaperTrader:
     def _check_sl(self, sym):
         pos = self.positions.get(sym)
         s = self.scan.get(sym)
-        if not pos or not s:
+        if not pos or not s or self._market_is_stale(sym):
             return
-        op = s.get("open", s["close"])
-        low = s.get("low", s["close"])
-        high = s.get("high", s["close"])
-        if pos["side"] == 1 and low <= pos["sl"]:
-            self._close(sym, "stop_loss", min(op, pos["sl"]))
-        elif pos["side"] == -1 and high >= pos["sl"]:
-            self._close(sym, "stop_loss", max(op, pos["sl"]))
+        px = s.get("current_price")
+        if px is None:
+            return
+        px = float(px)
+        if not np.isfinite(px) or px <= 0:
+            return
+        if pos["side"] == 1 and px <= pos["sl"]:
+            self._close(sym, "stop_loss", px)
+        elif pos["side"] == -1 and px >= pos["sl"]:
+            self._close(sym, "stop_loss", px)
 
     def _check_regime_flip(self, sym):
         pos = self.positions.get(sym)
@@ -405,19 +471,26 @@ class PaperTrader:
             self.refresh_daily()
         # 1b) Phase 16 public funding context (no-op while disabled)
         self._refresh_research_context()
-        # 2) scan 5M + manage positions + triggers for every alt
+        # 2) scan CLOSED 5m bars + manage tick exits/triggers with fresh prices
         prices = {}
         for sym in self.symbols:
             try:
                 self.scan_5m(sym)
-                prices[sym] = self.scan[sym]["close"]
+                s = self.scan[sym]
+                prices[sym] = s["current_price"]
+                fresh = not self._market_is_stale(sym)
                 if sym in self.positions:
-                    self._check_regime_flip(sym)
-                    if sym in self.positions:
+                    if fresh and not self._daily_stale.get(sym):
+                        self._check_regime_flip(sym)
+                    if sym in self.positions and fresh:
                         self._check_sl(sym)
-                if not self.halted and sym not in self.positions:
+                if (fresh and not self.halted and sym not in self.positions
+                        and not self._daily_stale.get(sym)):
                     side, msg = self._trigger(sym)
                     if side != 0:
+                        bar_open = s.get("bar_open_time")
+                        if not self._claim_entry_bar(sym, side, bar_open):
+                            continue
                         allowed, reason = evaluate_entry_filters(
                             sym, side, self._research_ctx.get(sym, {}))
                         if not allowed:
@@ -432,6 +505,7 @@ class PaperTrader:
                             if sym in self.positions:
                                 self._log(msg)
             except Exception as e:
+                self._scan_stale[sym] = True
                 console.print(f"[dim]scan failed {sym}: {type(e).__name__} {str(e)[:100]}[/]")
         # 3) session metrics + circuit breaker (flattens positions when tripped)
         self._mark_equity(prices)

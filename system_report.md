@@ -315,12 +315,18 @@ Agent rosters retained in the legacy module:
 
 Standalone loop replicating the Phase 11 strategy against Binance:
 
-- Every **4 hours**: 1D candles → closed Daily EMA(20)/ATR(14) → per-alt regime + high-vol
-  thresholds (`strategies/execution_rules.py`).
-- Every **5 seconds**: 5M candles → RSI(14)/EMA(20) → shared touch trigger check → open market
-  position. `_sl_mult` (1.5× or 2.0× Daily ATR) is applied in `_open`.
-- 10 USDT notional; SL = entry ∓ `sl_mult` × Daily ATR; exit on stop (wick + conservative gap fill
-  at bar open) or regime flip.
+- Every **4 hours**: closed 1D candles only (forming daily bar filtered by timestamp) → Daily
+  EMA(20)/ATR(14) → per-alt regime + high-vol thresholds (`strategies/execution_rules.py`).
+- Every **5 seconds**: 5M candles → closed 5m bars only drive RSI(14)/EMA(20) and the shared
+  touch trigger (`bar_open_time` is the immutable closed-bar identity). The forming candle's last
+  close is exposed only as `current_price` for tick-based exits. `_sl_mult` (1.5× or 2.0× Daily
+  ATR) is applied in `_open`.
+- 10 USDT notional; SL = entry ∓ `sl_mult` × Daily ATR; tick exit logic checks only the fresh
+  `current_price` (never historical bar open/high/low) against the stop, or exits on regime flip.
+- **Freshness / dedupe:** scan failures mark the symbol stale without advancing timestamps or
+  faking a fresh snapshot; stale or old closed bars block triggers and exit management. One entry
+  attempt is allowed per `(symbol, closed 5m bar, direction)`. Phase 16 filter-blocked attempts
+  consume that bar's claim; a new attempt needs a new closed bar.
 - **Modes:** `TESTNET` (BINANCE_TESTNET_API_KEY/SECRET env vars → real testnet futures orders via
   ccxt, STOP_MARKET reduce-only orders) or `SIM` (no keys → local fills with adverse entry/exit
   slippage `PAPER_SLIPPAGE_RATE` and both-side `FEE_RATE`).
@@ -348,17 +354,26 @@ uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 ### 13.1 Engine (`web/core/engine.py`) — Phase 14.1/14.2 locked daily regime
 
 - `fetch_klines()` hits `https://api.binance.com/api/v3/klines` — **zero API keys**.
-- `_refresh_daily()` computes the regime from CLOSED 1D candles only (`daily.iloc[:-1]`), raising on
-  insufficient history or invalid ATR. It adds high-vol mode via shared `high_vol_thresholds()` on
-  closed daily ATR% and stores `sl_atr_mult` / `exec_rsi_long` / `exec_rsi_short`.
+- `_refresh_daily()` computes the regime from CLOSED 1D candles only via `closed_bars_only()`
+  (timestamp check rather than positional slicing), raising on insufficient history or invalid
+  ATR. It adds high-vol mode via shared `high_vol_thresholds()` on closed daily ATR% and stores
+  `sl_atr_mult` / `exec_rsi_long` / `exec_rsi_short`.
 - The regime is **locked**: recomputed at most once per hour (`DAILY_REFRESH_SECONDS =
-  getattr(cfg, "REGIME_LOCK_SECONDS", 3600)`), held in `current_regimes`.
-- `_refresh_5m()` uses shared `features.indicators` + `execution_rules.execution_signal()` with the
-  locked regime and per-symbol thresholds. `refresh()` isolates daily vs 5M failures so a daily
-  outage keeps the last good locked regime while 5M state still updates.
+  getattr(cfg, "REGIME_LOCK_SECONDS", 3600)`), held in `current_regimes`. A failed daily refresh
+  keeps the last good locked regime, marks `daily_stale=True`, and retries next tick until success.
+- `_refresh_5m()` filters to CLOSED 5m bars via `closed_bars_only()` and enforces
+  `MARKET_DATA_MAX_BAR_AGE_SECONDS`; indicators/signals never consume the forming candle. The
+  forming candle's latest close becomes `current_price` (tick-based exits only); the last closed
+  bar's OHLC is retained for strategy inputs alongside immutable `bar_open_time` /
+  `bar_close_time` epoch seconds. Uses shared `features.indicators` + `execution_rules`.
+- **Failure semantics:** a failed refresh marks `stale=True`, zeros `signal` with an explicit
+  `stale_reason`, and never advances `updated` or `last_market_data_at`. Daily failures set
+  `daily_stale=True` and block entries. `is_market_data_stale(sym)` is True on stale flags,
+  missing timestamps, or when `last_market_data_at` is older than `MARKET_DATA_STALE_SECONDS`.
 - State per symbol: `{symbol, regime, daily_close, daily_ema20, daily_atr14, daily_dist_atr,
-  high_vol, sl_atr_mult, exec_rsi_long, exec_rsi_short, close, open, high, low, rsi_5m, ema20_5m,
-  ema_dist_pct, signal, signal_reason, updated}`.
+  high_vol, sl_atr_mult, exec_rsi_long, exec_rsi_short, close, current_price, bar_close, open,
+  high, low, bar_open_time, bar_close_time, rsi_5m, ema20_5m, ema_dist_pct, signal, signal_reason,
+  stale, daily_stale, stale_reason, last_market_data_at, updated}`.
 
 ### 13.2 Tracker (`web/core/tracker.py`) — Phase 14 scale-out & trailing stop
 
@@ -366,13 +381,21 @@ uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
   `sl_mult` × Daily ATR (1.5× base / 2.0× high-vol, passed from the engine).
 - **Accounting mirrors the backtest assumptions:** `settings.FEE_RATE` charged on BOTH entry and
   exit legs, plus `PAPER_SLIPPAGE_RATE` adverse slippage on entry and exit fills.
-- **Bar-based stops/targets:** `manage()` uses 5M `open/high/low/close` from engine state. Stop is
-  checked FIRST (conservative if a single bar touches both stop and target); gaps fill at the bar
-  open rather than the stop price; then first target banks 50% and moves SL to **breakeven**
-  (`remaining_qty/remaining_size`, `partial_pnl`); then regime flip closes the runner.
+- **Tick-based stops/targets:** `manage()` evaluates ONLY the fresh live `current_price` from
+  engine state (never historical bar open/high/low, so a 5s poll cannot replay an old candle's
+  wick). Stops/targets fill at `current_price`; stale snapshots are skipped entirely (no exits
+  priced during a data outage). First target banks 50% and moves SL to **breakeven**
+  (`remaining_qty/remaining_size`, `partial_pnl`); then regime flip closes the runner. Closed-bar
+  excursion/gap-fill simulation remains in the backtest engine only.
 - **Entry vetoes:** halted session, symbol already open, 1-hour regime-flip cooldown (restored
-  from persisted history on restart), `MAX_CONCURRENT_POSITIONS`, and correlation veto using live
-  rolling 5M log-returns (fail-closed on fetch/correlation errors).
+  from persisted history on restart), `MAX_CONCURRENT_POSITIONS`, and side-aware correlation veto
+  using CLOSED 5m log-returns timestamp-aligned on a common UTC index (≥10 overlap, threshold
+  `CORRELATION_VETO_THRESHOLD`). Same-direction correlated exposure is vetoed; opposite-side
+  positively correlated exposure is allowed (offsetting); opposite-side negative correlation is
+  vetoed. Correlation/network fetches run OUTSIDE `self._lock`; open state is revalidated under
+  the lock after fetching and fetch errors fail closed (entry refused).
+- **Entry dedupe:** `claim_entry_bar()` allows one attempt per `(symbol, bar_open_time, side)`;
+  opened positions record `entry_bar_open_time`.
 - **Persistence:** `paper_positions` (open/partial/closed state), `paper_trades` (closed and
   partial leg history), and `paper_meta` (peak equity, UTC day/day-start equity, halt flags/reason).
   On startup the tracker reloads open/partial positions, closed trade history, realized P&L, peak
@@ -398,8 +421,12 @@ uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 | `/ws` | WS | Pushes state every 5 s to browsers |
 
 - Background loop (`lifespan` task) runs `_run_tick()` every 5 s: refresh engine (in a worker
-  thread) → paper cycle (open on fresh signals, `manage()`, metrics, active positions; also in a
-  worker thread) → log closures/partials → concurrent WebSocket broadcast via `asyncio.gather`.
+  thread) → paper cycle (open only when state is fresh and not daily-stale with valid
+  `current_price`/`bar_open_time`, claim the closed bar per direction, apply Phase 16 filters,
+  `manage()`, metrics, active positions; also in a worker thread) → log closures/partials →
+  concurrent WebSocket broadcast via `asyncio.gather`.
+- `/api/partial/{symbol}` and `/api/close/{symbol}` reject stale market data and price fills from
+  the fresh `current_price` only.
 - The first background tick is guarded like subsequent ticks so a startup outage cannot kill the
   task; entry logs use the actual slipped fill price `pos['entry']`.
 - `/api/klines/{symbol}` validates the symbol against the supported set (404 unknown) and returns
@@ -513,6 +540,9 @@ output. With the master switch off, behavior is identical to the existing system
   drawdown), the funding-alignment filter is enabled by default (`PHASE16_ENABLED=True`); setting
   it to `False` restores the exact baseline. Caveat: the validation window has 29 filtered trades,
   so this remains a modest-sample result.
+- **Phase 11 baseline runner:** `scripts/run_phase11.py` passes an explicit
+  `BASELINE_FILTER = {"enabled": False}` to `WalkForwardBacktest`, so the raw Phase 11/14.2
+  baseline stays filter-free even while `PHASE16_ENABLED=True`.
 
 ---
 
@@ -534,6 +564,7 @@ output. With the master switch off, behavior is identical to the existing system
 | Fees/costs | `FEE_RATE=0.001` (0.1% taker/side), `BASE_SLIPPAGE=0.0005`, `PAPER_SLIPPAGE_RATE=0.0005` |
 | Paper (Phase 12) | `PAPER_POSITION_USD=10`, start $10k, scan 5 s, daily regime 4 h, breaker −$50 |
 | Phase 14/14.1 | `PAPER_SL_DAILY_ATR=1.5`, `REGIME_FLIP_COOLDOWN=3600` (tracker), `REGIME_LOCK_SECONDS=3600`, `DAILY_REFRESH_SECONDS=14400` |
+| Live data freshness | `MARKET_DATA_STALE_SECONDS=60`, `MARKET_DATA_MAX_BAR_AGE_SECONDS=900` |
 
 ---
 
@@ -596,9 +627,17 @@ artifacts ignored by git.
   survive server restarts via SQLite (`paper_positions`, `paper_trades`, `paper_meta`). Only the
   in-memory `TRADE_SIGNALS` display log resets on restart.
 - There is **no take-profit** beyond the Phase 14 50% bank; the runner rides until breakeven SL or
-  regime flip. On a bar touching both stop and target, the stop is assumed first (conservative).
-- On a gap past the SL, fills use the bar open (conservative), not the stop price; entry/exit
-  slippage and both-side taker fees are applied in paper accounting and backtests.
+  regime flip. Live/paper tick exits evaluate only the fresh `current_price`; historical
+  closed-bar wicks cannot trigger live exits. The backtest still simulates intrabar high/low paths
+  on bars (conservative stop-first, gap-open fills) and applies both-side fees/slippage.
+- Market-data failures mark state stale (zero `signal`, explicit `stale_reason`) without advancing
+  `updated`/`last_market_data_at`; entries and tick exit management are blocked/skipped while
+  stale or when the latest closed 5m bar exceeds `MARKET_DATA_MAX_BAR_AGE_SECONDS`. Live entries
+  are deduped per `(symbol, closed 5m bar, side)` and use `bar_open_time` as the immutable
+  closed-bar identity. `paper_trader.py` applies the same closed-bar, freshness, and dedupe rules.
+- Live correlation vetoes align CLOSED 5m log-returns on UTC timestamps and are side-aware
+  (same-direction correlated exposure vetoed; opposite-side offsets allowed); market data is
+  fetched outside the tracker lock and entry limits are revalidated under the lock.
 - The active backtest does not use HMM, Council, or Oracle gating; those layers remain legacy
   research code. `models/oracle.pt` is stale and unused by the live path.
 - The live engine/tracker run on public spot data; paper only — no real orders are ever placed
@@ -623,6 +662,7 @@ artifacts ignored by git.
   settled Binance funding history (29 vs 33 trades, +1.65% vs -1.80% return, PF 1.173 vs 0.785,
   max DD -5.74% vs -7.30%); set `PHASE16_ENABLED=False` to restore the exact baseline. Missing
   funding data fails open. The live-only liquidation-cascade veto is disabled by default because
-  no keyless historical liquidation tape exists to validate it.
+  no keyless historical liquidation tape exists to validate it. `scripts/run_phase11.py`
+  explicitly disables filters (`BASELINE_FILTER={"enabled": False}`) for raw baseline runs.
 - Tests use temporary SQLite databases and avoid network calls; cached data under `data/` may be
   stale, so offline validation should read cached CSVs directly rather than invoking a fetch.
