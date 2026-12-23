@@ -293,6 +293,49 @@ def test_open_position_fetches_correlation_outside_lock_and_vetoes(tmp_path):
     assert all(lock_was_free)
 
 
+def test_partial_runner_trailing_stop_updates_and_persists(tmp_path):
+    t1 = _new_tracker(tmp_path)
+    pos = t1.open_position("SOL", 1, 100.0, 2.0, sl_mult=1.5)
+    entry, qty, target = pos["entry"], pos["qty"], pos["target"]
+    assert pos["trail_extreme"] == pytest.approx(entry)
+    assert pos["sl_mult"] == pytest.approx(1.5)
+
+    # Scale out 50% at target+0.5; runner stop moves to breakeven.
+    _, partials = t1.manage(_state(target + 0.5))
+    assert len(partials) == 1
+    p1 = t1.positions["SOL"]
+    assert p1["status"] == "partial"
+    assert p1["sl"] == pytest.approx(entry)
+    assert p1["trail_extreme"] == pytest.approx(target + 0.5)
+
+    # New high > 2x ATR favorable excursion activates the 2x ATR trail.
+    _, partials = t1.manage(_state(entry + 5.0))
+    assert partials == []
+    p1 = t1.positions["SOL"]
+    assert p1["trail_extreme"] == pytest.approx(entry + 5.0)
+    assert p1["sl"] == pytest.approx(entry + 1.0)
+
+    # A lower tick never loosens the stop or rewinds the extreme.
+    _, partials = t1.manage(_state(entry + 4.2))
+    p1 = t1.positions["SOL"]
+    assert p1["trail_extreme"] == pytest.approx(entry + 5.0)
+    assert p1["sl"] == pytest.approx(entry + 1.0)
+
+    # Restart: partial status, remaining qty and trailing state survive.
+    t2 = _new_tracker(tmp_path)
+    p2 = t2.positions["SOL"]
+    assert p2["status"] == "partial"
+    assert p2["remaining_qty"] == pytest.approx(qty / 2.0)
+    assert p2["trail_extreme"] == pytest.approx(entry + 5.0)
+    assert p2["sl"] == pytest.approx(entry + 1.0)
+    assert p2["sl_mult"] == pytest.approx(1.5)
+
+    # Fresh price under the persisted trailing stop closes the runner there.
+    closures, _ = t2.manage(_state(entry + 0.5))
+    assert len(closures) == 1
+    assert closures[0][2] == "STOP LOSS"
+
+
 def test_open_position_fails_closed_when_correlation_fetch_errors(tmp_path):
     t = _new_tracker(tmp_path)
     assert t.open_position("SOL", 1, 100.0, 2.0) is not None

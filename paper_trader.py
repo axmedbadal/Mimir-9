@@ -9,10 +9,18 @@ This module runs it LIVE against Binance USDT-M TESTNET futures:
   * SHORT : Bearish regime AND RSI>65 AND high>=EMA(20)  -> market SHORT
   * sizing: 10 USDT notional per trade
   * SL    : stop-loss order at Entry -/+ (sl_mult x Daily ATR)
-  * exit  : if the Daily regime flips against the position -> close immediately
+  * exits : at entry +/- (sl_mult x Daily ATR) bank 50% and move SL to
+            breakeven; the runner trails 2x Daily ATR behind the post-entry
+            extreme once 2x Daily ATR in favor (never worse than the initial
+            stop / breakeven). A Daily regime flip closes the remainder.
+  * live  : tick exits evaluate ONLY the fresh current_price (never a closed
+            bar's wick); stale data blocks triggers and exit management.
   * costs : taker fee per side + adverse slippage in SIM fills
-  * safety: max 1 position per alt; circuit breaker if paper daily P&L < -$50
-            (flattens open positions and blocks new entries)
+  * limits: MAX_CONCURRENT_POSITIONS, side-aware 5m log-return correlation
+            veto (fetch failures fail closed), 1h REGIME FLIP cooldown
+  * safety: circuit breaker if paper daily P&L < -$50 (flattens open
+            positions and blocks new entries); missing/invalid Daily ATR
+            rejects the entry (never a fabricated fallback).
 
 The trigger / high-vol threshold rules are shared with the backtest and web
 engine via ``strategies.execution_rules``.
@@ -38,6 +46,8 @@ from intelligence.research_context import fetch_funding_context
 from risk.research_filters import evaluate_entry_filters
 from strategies.execution_rules import (
     BULL, BEAR, daily_regime, high_vol_thresholds, execution_signal,
+    initial_stop as calc_initial_stop, scale_out_target, effective_stop,
+    stop_breached, target_reached, update_extreme, aligned_correlation,
 )
 
 console = Console()
@@ -120,6 +130,7 @@ class PaperTrader:
         self._scan_stale = {s: True for s in self.symbols}
         self._last_market_data_at = {s: None for s in self.symbols}
         self._entry_bars = {}      # sym -> set((bar_open_time, side))
+        self._flip_cooldown = {}   # sym -> timestamp of last REGIME FLIP exit
         self._sl_mult = {s: settings.PAPER_SL_DAILY_ATR for s in self.symbols}
         self._rsi_long = {s: settings.EXEC_RSI_LONG for s in self.symbols}
         self._rsi_short = {s: settings.EXEC_RSI_SHORT for s in self.symbols}
@@ -209,10 +220,59 @@ class PaperTrader:
         eq = self.session["start_equity"] + self._realized
         for sym, pos in self.positions.items():
             px = prices.get(sym, pos["entry"])
-            upnl = (px - pos["entry"]) * pos["qty"] * pos["side"]
+            qty = float(pos.get("remaining_qty") if pos.get("remaining_qty") is not None else pos["qty"])
+            upnl = (px - pos["entry"]) * qty * pos["side"]
             eq += upnl
         self.session["equity"] = eq
         self.session["pnl_today"] = eq - self.session["day_start_equity"]
+
+    def _in_flip_cooldown(self, sym):
+        """True if a REGIME FLIP closed this symbol within the cooldown (1h)."""
+        ts = self._flip_cooldown.get(sym)
+        if ts is None:
+            return False
+        cooldown = float(getattr(settings, "REGIME_FLIP_COOLDOWN", 3600.0))
+        return (time.time() - ts) < cooldown
+
+    def _fetch_log_returns(self, sym, window=None):
+        """Closed 5m log-returns for correlation veto (network I/O)."""
+        window = int(window or getattr(settings, "CORR_RETURN_WINDOW", 20))
+        raw = _candles(self.ex, self.data_symbol[sym], "5m", limit=window + 6)
+        if raw is None or len(raw) < 2:
+            return None
+        cutoff = pd.Timestamp(time.time(), unit="s", tz="UTC") - pd.Timedelta(minutes=5)
+        closed = raw[raw.index <= cutoff]
+        if closed is None or len(closed) < 2:
+            return None
+        close = pd.to_numeric(closed["close"], errors="coerce").astype(float)
+        ret = (np.log(close.where(close > 0))
+               .replace([np.inf, -np.inf], np.nan).dropna().tail(window))
+        return ret
+
+    def _correlation_veto(self, sym, side):
+        """Side-aware same-direction correlation veto vs open positions.
+
+        Fetches closed 5m returns for the candidate and every open symbol.
+        Fetch errors fail CLOSED (entry blocked); opposite-side aligned
+        exposure is a partial hedge and is allowed.
+        """
+        others = {o: int(p["side"]) for o, p in self.positions.items() if o != sym}
+        if not others:
+            return False
+        returns = {}
+        try:
+            for k in ({sym} | set(others)):
+                returns[k] = self._fetch_log_returns(k)
+        except Exception as e:
+            self._log(f"correlation veto check failed {sym}: {type(e).__name__} "
+                      f"{str(e)[:100]} - entry blocked")
+            return True
+        threshold = float(getattr(settings, "CORRELATION_VETO_THRESHOLD", 0.7))
+        for other, other_side in others.items():
+            c = aligned_correlation(returns.get(sym), returns.get(other))
+            if c is not None and c * side * other_side > threshold:
+                return True
+        return False
 
     def _circuit_breaker(self):
         if not self.halted and self.session["pnl_today"] <= settings.PAPER_CIRCUIT_BREAKER_USD:
@@ -328,24 +388,117 @@ class PaperTrader:
         return 0, ""
 
     # ----------------------------------------------------------- live actions
+    def _price_precision(self, futsym, price):
+        """Round a price to the exchange's tick precision when available."""
+        fn = getattr(self.ex, "price_to_precision", None)
+        if callable(fn):
+            try:
+                return float(fn(futsym, float(price)))
+            except Exception:
+                pass
+        return float(price)
+
+    def _qty_precision(self, futsym, qty):
+        """Round a quantity to the exchange's amount precision when available."""
+        fn = getattr(self.ex, "amount_to_precision", None)
+        if callable(fn):
+            try:
+                return float(fn(futsym, float(qty)))
+            except Exception:
+                pass
+        return float(qty)
+
+    def _sync_sl_order(self, sym, pos, force=False):
+        """Replace the TESTNET STOP_MARKET order for the current stop/qty.
+
+        Live-only; SIM returns immediately.  Cancel failures are logged and
+        abort the replacement so duplicate reduce-only orders are not placed;
+        placement failures clear sl_order_id so the next tick can retry.
+        """
+        if not self.live:
+            return True
+        futsym = self.order_symbol[sym]
+        target_sl = self._price_precision(futsym, pos["sl"])
+        if (not force and pos.get("sl_order_id")
+                and pos.get("sl_order_price") is not None
+                and abs(target_sl - float(pos["sl_order_price"])) < 1e-12):
+            return True
+        old_id = pos.get("sl_order_id")
+        if old_id:
+            try:
+                self.ex.cancel_order(old_id, futsym)
+                pos["sl_order_id"] = None
+                pos["sl_order_price"] = None
+            except Exception as e:
+                self._log(f"SL cancel failed {sym}: {type(e).__name__} "
+                          f"{str(e)[:100]} - keeping existing SL")
+                return False
+        qty = pos.get("remaining_qty")
+        if qty is None:
+            qty = pos["qty"]
+        qty = self._qty_precision(futsym, float(qty))
+        if not np.isfinite(qty) or qty <= 0:
+            self._log(f"SL replace skipped {sym}: invalid quantity")
+            return False
+        try:
+            sl_order = self.ex.create_order(
+                futsym, "STOP_MARKET", pos["side"] == 1 and "sell" or "buy",
+                qty, None, {"stopPrice": target_sl, "reduceOnly": True})
+            pos["sl_order_id"] = sl_order.get("id") if isinstance(sl_order, dict) else None
+            pos["sl_order_price"] = target_sl
+            return True
+        except Exception as e:
+            self._log(f"SL replace failed {sym}: {type(e).__name__} "
+                      f"{str(e)[:120]} - tracked stop kept, will retry")
+            pos["sl_order_id"] = None
+            pos["sl_order_price"] = None
+            return False
+
     def _open(self, sym, side):
         if sym in self.positions or self.halted:
+            return
+        if self._in_flip_cooldown(sym):
+            self._log(f"entry skipped {sym}: regime-flip cooldown active")
+            return
+        max_pos = int(getattr(settings, "MAX_CONCURRENT_POSITIONS", 2))
+        if len(self.positions) >= max_pos:
+            self._log(f"entry skipped {sym}: max concurrent positions ({max_pos})")
             return
         px_signal = self.scan.get(sym, {}).get("current_price")
         if px_signal is None or not np.isfinite(float(px_signal)) or float(px_signal) <= 0:
             self._log(f"entry skipped {sym}: no fresh current_price")
             return
         px_signal = float(px_signal)
-        daily_atr = float(self.daily_atr.get(sym, px_signal * 0.03))
-        sl_dist = float(self._sl_mult.get(sym, settings.PAPER_SL_DAILY_ATR)) * daily_atr
+        raw_atr = self.daily_atr.get(sym)
+        try:
+            daily_atr = float(raw_atr)
+        except (TypeError, ValueError):
+            daily_atr = None
+        if daily_atr is None or not np.isfinite(daily_atr) or daily_atr <= 0:
+            self._log(f"entry skipped {sym}: Daily ATR missing/invalid")
+            return
+        try:
+            sl_mult = float(self._sl_mult.get(sym, settings.PAPER_SL_DAILY_ATR))
+        except (TypeError, ValueError):
+            sl_mult = None
+        if sl_mult is None or not np.isfinite(sl_mult) or sl_mult <= 0:
+            self._log(f"entry skipped {sym}: invalid SL multiplier")
+            return
+        if self.positions and self._correlation_veto(sym, side):
+            self._log(f"entry skipped {sym}: correlation veto")
+            return
         px = px_signal
-        qty = self.position_usd / px_signal
+        qty = self.position_usd / px
         order_id = sl_order_id = None
+        sl_order_price = None
 
         if self.live:
             futsym = self.order_symbol[sym]
             try:
-                qty = float(self.ex.amount_to_precision(futsym, qty))
+                qty = self._qty_precision(futsym, qty)
+                if not np.isfinite(qty) or qty <= 0:
+                    self._log(f"entry failed {sym}: invalid exchange quantity")
+                    return
                 order = self.ex.create_market_order(futsym, side == 1 and "buy" or "sell", qty)
                 order_id = order.get("id")
                 fill = order.get("average") or order.get("price")
@@ -356,13 +509,27 @@ class PaperTrader:
             except Exception as e:
                 self._log(f"entry failed {sym}: {type(e).__name__} {str(e)[:160]}")
                 return
-            sl_price = px - sl_dist if side == 1 else px + sl_dist
+        else:
+            px = px_signal * (1.0 + side * settings.PAPER_SLIPPAGE_RATE)
+            qty = self.position_usd / px
+
+        if not np.isfinite(px) or px <= 0 or not np.isfinite(qty) or qty <= 0:
+            self._log(f"entry failed {sym}: invalid fill price/qty")
+            return
+        sl_price = calc_initial_stop(px, side, daily_atr, sl_mult)
+        target = scale_out_target(px, side, daily_atr, sl_mult)
+        sl_dist = abs(px - sl_price)
+
+        if self.live:
+            futsym = self.order_symbol[sym]
+            sl_order_price = self._price_precision(futsym, sl_price)
             try:
                 sl_order = self.ex.create_order(
                     futsym, "STOP_MARKET", side == 1 and "sell" or "buy", qty,
-                    None, {"stopPrice": sl_price, "reduceOnly": True})
-                sl_order_id = sl_order.get("id")
+                    None, {"stopPrice": sl_order_price, "reduceOnly": True})
+                sl_order_id = sl_order.get("id") if isinstance(sl_order, dict) else None
             except Exception as e:
+                sl_order_price = None
                 self._log(f"SL order failed {sym}: {type(e).__name__} {str(e)[:120]} "
                           f"- attempting emergency close")
                 try:
@@ -375,16 +542,15 @@ class PaperTrader:
                 else:
                     self._log(f"emergency close filled {sym}; entry rolled back, no position tracked")
                     return
-        else:
-            px = px_signal * (1.0 + side * settings.PAPER_SLIPPAGE_RATE)
-            qty = self.position_usd / px
-            sl_price = px - sl_dist if side == 1 else px + sl_dist
 
         self.positions[sym] = {
             "side": side, "qty": qty, "entry": px, "sl": sl_price,
-            "daily_atr": daily_atr,
+            "sl_mult": sl_mult, "daily_atr": daily_atr, "target": target,
+            "extreme": px, "partial_taken": False, "partial_pnl": 0.0,
+            "remaining_qty": qty, "size": self.position_usd, "status": "open",
             "entry_bar_open_time": self.scan.get(sym, {}).get("bar_open_time"),
             "ts": self._now(), "order_id": order_id, "sl_order_id": sl_order_id,
+            "sl_order_price": sl_order_price,
         }
         self._log(f"{sym.split('/')[0]} {'LONG' if side == 1 else 'SHORT'} EXECUTED @ ${px:.4f} "
                   f"| qty {qty:.4f} | SL ${sl_price:.4f} ({(abs(sl_dist) / px) * 100:.1f}%)")
@@ -402,12 +568,17 @@ class PaperTrader:
                 self._log(f"close skipped {sym}: no fresh current_price")
                 return
             px = float(live)
+        qty = float(pos.get("remaining_qty") if pos.get("remaining_qty") is not None else pos["qty"])
         if self.live:
             futsym = self.order_symbol[sym]
             try:
+                qty = self._qty_precision(futsym, qty)
+                if not np.isfinite(qty) or qty <= 0:
+                    self._log(f"close skipped {sym}: invalid quantity")
+                    return
                 order = self.ex.create_order(
                     futsym, "MARKET", pos["side"] == 1 and "sell" or "buy",
-                    pos["qty"], None, {"reduceOnly": True})
+                    qty, None, {"reduceOnly": True})
                 if isinstance(order, dict):
                     ofill = order.get("average") or order.get("price")
                     if ofill is not None:
@@ -420,39 +591,194 @@ class PaperTrader:
             if pos.get("sl_order_id"):
                 try:
                     self.ex.cancel_order(pos["sl_order_id"], futsym)
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._log(f"SL cancel failed {sym}: {type(e).__name__} "
+                              f"{str(e)[:100]} - position closed locally")
         else:
             px = px * (1.0 - pos["side"] * settings.PAPER_SLIPPAGE_RATE)
 
         self.positions.pop(sym, None)
-        gross = (px - pos["entry"]) * pos["qty"] * pos["side"]
-        entry_fee = pos["entry"] * pos["qty"] * settings.FEE_RATE
-        exit_fee = px * pos["qty"] * settings.FEE_RATE
+        gross = (px - pos["entry"]) * qty * pos["side"]
+        entry_fee = pos["entry"] * qty * settings.FEE_RATE
+        exit_fee = px * qty * settings.FEE_RATE
         pnl = gross - entry_fee - exit_fee
+        partial_pnl = float(pos.get("partial_pnl", 0.0) or 0.0)
+        total_pnl = pnl + partial_pnl
         self._realized += pnl
         self.session["trades_taken"] += 1
-        if pnl > 0:
+        if total_pnl > 0:
             self.session["wins"] += 1
         else:
             self.session["losses"] += 1
-        self._log(f"CLOSE {sym.split('/')[0]} ({reason}) @ ${px:.4f} | P&L {pnl:+.2f} USDT")
+        if reason == "regime_exit":
+            self._flip_cooldown[sym] = time.time()
+        self._log(f"CLOSE {sym.split('/')[0]} ({reason}) @ ${px:.4f} | "
+                  f"P&L {total_pnl:+.2f} USDT")
+
+    def _partial_close(self, sym, price):
+        """Bank scale_out_fraction of the position and move SL to breakeven."""
+        pos = self.positions.get(sym)
+        if not pos or pos.get("partial_taken"):
+            return None
+        try:
+            px = float(price)
+        except (TypeError, ValueError):
+            return None
+        if not np.isfinite(px) or px <= 0:
+            return None
+        frac = float(getattr(settings, "EXEC_SCALE_OUT_FRACTION", 0.5))
+        avail = float(pos.get("remaining_qty") if pos.get("remaining_qty") is not None else pos["qty"])
+        part_qty = avail * frac
+        if part_qty <= 0:
+            return None
+        exit_px = px
+        if self.live:
+            futsym = self.order_symbol[sym]
+            try:
+                ord_qty = self._qty_precision(futsym, part_qty)
+                if not np.isfinite(ord_qty) or ord_qty <= 0:
+                    self._log(f"partial close skipped {sym}: invalid quantity")
+                    return None
+                order = self.ex.create_order(
+                    futsym, "MARKET", pos["side"] == 1 and "sell" or "buy",
+                    ord_qty, None, {"reduceOnly": True})
+                if isinstance(order, dict):
+                    ofill = order.get("average") or order.get("price")
+                    if ofill is not None:
+                        ofill = float(ofill)
+                        if np.isfinite(ofill) and ofill > 0:
+                            exit_px = ofill
+                part_qty = ord_qty
+            except Exception as e:
+                self._log(f"partial close failed {sym}: {type(e).__name__} "
+                          f"{str(e)[:120]} - position kept")
+                return None
+        else:
+            exit_px = px * (1.0 - pos["side"] * settings.PAPER_SLIPPAGE_RATE)
+
+        gross = (exit_px - pos["entry"]) * part_qty * pos["side"]
+        entry_fee = pos["entry"] * part_qty * settings.FEE_RATE
+        exit_fee = exit_px * part_qty * settings.FEE_RATE
+        pnl = gross - entry_fee - exit_fee
+        pos["remaining_qty"] = max(0.0, avail - part_qty)
+        if "size" in pos and pos["qty"]:
+            pos["remaining_size"] = float(pos["size"]) * (pos["remaining_qty"] / float(pos["qty"]))
+        pos["partial_taken"] = True
+        pos["partial_pnl"] = pnl
+        pos["status"] = "partial"
+        pos["sl"] = pos["entry"]          # breakeven floor for the runner
+        self._realized += pnl
+        self._update_trailing(sym, px, sync_live=False)
+        if self.live:
+            self._sync_sl_order(sym, pos, force=True)
+        self._log(f"PARTIAL {sym.split('/')[0]} 50% @ ${exit_px:.4f} | "
+                  f"P&L {pnl:+.2f} USDT | SL -> ${pos['sl']:.4f}")
+        return pnl
+
+    def _update_trailing(self, sym, price, sync_live=True):
+        """Update the runner's post-entry extreme and effective trailing stop.
+
+        Uses the fresh ``price`` observation only and is called AFTER exit
+        checks so the new stop applies from the next tick.  Never loosens stop.
+        """
+        pos = self.positions.get(sym)
+        if not pos:
+            return
+        try:
+            px = float(price)
+            entry = float(pos["entry"])
+            side = int(pos["side"])
+            daily_atr = float(pos.get("daily_atr"))
+            sl_mult = float(pos.get("sl_mult", settings.PAPER_SL_DAILY_ATR))
+        except (TypeError, ValueError):
+            return
+        if (not np.isfinite(px) or px <= 0 or not np.isfinite(entry)
+                or not np.isfinite(daily_atr) or daily_atr <= 0
+                or not np.isfinite(sl_mult) or sl_mult <= 0):
+            return
+        prev = pos.get("extreme", entry)
+        try:
+            prev = float(prev)
+        except (TypeError, ValueError):
+            prev = entry
+        extreme = update_extreme(side, prev, px)
+        init_stop = calc_initial_stop(entry, side, daily_atr, sl_mult)
+        partial_taken = bool(pos.get("partial_taken")) or pos.get("status") == "partial"
+        new_sl = effective_stop(
+            side, entry, init_stop, extreme, daily_atr,
+            partial_taken=partial_taken,
+            trail_atr=float(getattr(settings, "EXEC_TRAIL_DAILY_ATR", 2.0)),
+            activate_atr=float(getattr(settings, "EXEC_TRAIL_ACTIVATE_ATR", 2.0)))
+        old_sl = float(pos.get("sl", new_sl))
+        new_sl = max(old_sl, new_sl) if side == 1 else min(old_sl, new_sl)
+        pos["extreme"] = float(extreme)
+        pos["sl"] = float(new_sl)
+        if sync_live and self.live:
+            # _sync_sl_order is a no-op when the live STOP_MARKET already
+            # matches; calling it every tick also retries a previously failed
+            # cancel/replace instead of waiting for the stop to move again.
+            self._sync_sl_order(sym, pos)
+
+    def _manage_position(self, sym):
+        """Tick-based position management using the fresh current_price only.
+
+        Order: 1) stop-first full close, 2) first-target partial scale-out with
+        breakeven/trailing runner, 3) daily regime flip close, 4) update
+        extreme/trailing stop for the NEXT tick.  Stale data skips everything.
+        """
+        pos = self.positions.get(sym)
+        if not pos or self._market_is_stale(sym):
+            return
+        s = self.scan.get(sym)
+        if not s:
+            return
+        px_raw = s.get("current_price")
+        try:
+            px = float(px_raw)
+        except (TypeError, ValueError):
+            return
+        if not np.isfinite(px) or px <= 0:
+            return
+        side = int(pos["side"])
+
+        # 1) stop loss first
+        if stop_breached(side, px, px, pos["sl"]):
+            self._close(sym, "stop_loss", px)
+            return
+
+        # 2) first target -> bank partial, runner trails from breakeven
+        if not pos.get("partial_taken"):
+            target = pos.get("target")
+            if target is not None and target_reached(side, px, px, target):
+                self._partial_close(sym, px)
+                return
+
+        # 3) daily regime flip closes the remainder
+        if not self._daily_stale.get(sym):
+            regime = self.regimes.get(sym)
+            if regime and ((side == 1 and regime == BEAR)
+                           or (side == -1 and regime == BULL)):
+                self._close(sym, "regime_exit", px)
+                return
+
+        # 4) no exit this tick -> update extreme/stop for next tick
+        self._update_trailing(sym, px)
 
     def _check_sl(self, sym):
         pos = self.positions.get(sym)
         s = self.scan.get(sym)
         if not pos or not s or self._market_is_stale(sym):
-            return
+            return False
         px = s.get("current_price")
         if px is None:
-            return
+            return False
         px = float(px)
         if not np.isfinite(px) or px <= 0:
-            return
-        if pos["side"] == 1 and px <= pos["sl"]:
+            return False
+        if stop_breached(int(pos["side"]), px, px, pos["sl"]):
             self._close(sym, "stop_loss", px)
-        elif pos["side"] == -1 and px >= pos["sl"]:
-            self._close(sym, "stop_loss", px)
+            return True
+        return False
 
     def _check_regime_flip(self, sym):
         pos = self.positions.get(sym)
@@ -479,11 +805,10 @@ class PaperTrader:
                 s = self.scan[sym]
                 prices[sym] = s["current_price"]
                 fresh = not self._market_is_stale(sym)
-                if sym in self.positions:
-                    if fresh and not self._daily_stale.get(sym):
-                        self._check_regime_flip(sym)
-                    if sym in self.positions and fresh:
-                        self._check_sl(sym)
+                if sym in self.positions and fresh:
+                    # Unified exits on fresh current_price: stop-first, first-target
+                    # partial + breakeven/trailing runner, daily regime flip.
+                    self._manage_position(sym)
                 if (fresh and not self.halted and sym not in self.positions
                         and not self._daily_stale.get(sym)):
                     side, msg = self._trigger(sym)

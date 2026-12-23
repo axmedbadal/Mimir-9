@@ -30,6 +30,14 @@ import numpy as np
 import pandas as pd
 
 from web.core.engine import fetch_klines, BINANCE_SYMBOLS
+from strategies.execution_rules import (
+    initial_stop as calc_initial_stop,
+    scale_out_target,
+    effective_stop,
+    stop_breached,
+    target_reached,
+    aligned_correlation,
+)
 
 try:
     from config import settings
@@ -38,6 +46,9 @@ try:
     SLIPPAGE_RATE = float(getattr(settings, "PAPER_SLIPPAGE_RATE", settings.BASE_SLIPPAGE))
     POSITION_USD = float(getattr(settings, "PAPER_POSITION_USD", 10.0))
     SL_DAILY_ATR = float(getattr(settings, "EXEC_SL_DAILY_ATR", 1.5))
+    SCALE_OUT_FRACTION = float(getattr(settings, "EXEC_SCALE_OUT_FRACTION", 0.5))
+    TRAIL_DAILY_ATR = float(getattr(settings, "EXEC_TRAIL_DAILY_ATR", 2.0))
+    TRAIL_ACTIVATE_ATR = float(getattr(settings, "EXEC_TRAIL_ACTIVATE_ATR", 2.0))
     CIRCUIT_BREAKER = float(getattr(settings, "PAPER_CIRCUIT_BREAKER_USD", -50.0))
     REGIME_FLIP_COOLDOWN = float(getattr(settings, "REGIME_FLIP_COOLDOWN", 3600.0))
     MAX_CONCURRENT_POSITIONS = getattr(settings, "MAX_CONCURRENT_POSITIONS", 2)
@@ -51,6 +62,9 @@ except Exception:
     SLIPPAGE_RATE = 0.0005
     POSITION_USD = 10.0
     SL_DAILY_ATR = 1.5
+    SCALE_OUT_FRACTION = 0.5
+    TRAIL_DAILY_ATR = 2.0
+    TRAIL_ACTIVATE_ATR = 2.0
     CIRCUIT_BREAKER = -50.0
     REGIME_FLIP_COOLDOWN = 3600.0
     MAX_CONCURRENT_POSITIONS = 2
@@ -79,7 +93,9 @@ CREATE TABLE IF NOT EXISTS paper_positions (
     exit_price     REAL,
     exit_reason    TEXT,
     pnl_usd        REAL,
-    closed_at      REAL
+    closed_at      REAL,
+    trail_extreme  REAL,
+    sl_mult        REAL
 );
 """
 
@@ -111,6 +127,8 @@ SCHEMA_MIGRATIONS = [
     ("remaining_size", "ALTER TABLE paper_positions ADD COLUMN remaining_size REAL"),
     ("target",         "ALTER TABLE paper_positions ADD COLUMN target REAL"),
     ("partial_pnl",    "ALTER TABLE paper_positions ADD COLUMN partial_pnl REAL"),
+    ("trail_extreme",  "ALTER TABLE paper_positions ADD COLUMN trail_extreme REAL"),
+    ("sl_mult",        "ALTER TABLE paper_positions ADD COLUMN sl_mult REAL"),
 ]
 
 
@@ -170,24 +188,30 @@ class PaperTracker:
         """Restore any status='open'/'partial' trades so they survive a restart."""
         cur = self.conn.execute(
             "SELECT symbol, side, entry, qty, size, sl, daily_atr, opened, "
-            "status, remaining_qty, remaining_size, target, partial_pnl "
+            "status, remaining_qty, remaining_size, target, partial_pnl, "
+            "trail_extreme, sl_mult "
             "FROM paper_positions WHERE status IN ('open','partial')")
         for sym, side, entry, qty, size, sl, daily_atr, opened, status, \
-                rem_qty, rem_size, target, partial_pnl in cur.fetchall():
+                rem_qty, rem_size, target, partial_pnl, trail_extreme, sl_mult in cur.fetchall():
             if rem_qty is None:
                 rem_qty = qty
             if rem_size is None:
                 rem_size = size
+            if sl_mult is None or not float(sl_mult) > 0:
+                sl_mult = SL_DAILY_ATR
             if target is None:   # pre-Phase-14 row: backfill first target
-                atr_band = SL_DAILY_ATR * float(daily_atr)
+                atr_band = float(sl_mult) * float(daily_atr)
                 target = float(entry) + atr_band if int(side) == 1 else float(entry) - atr_band
+            if trail_extreme is None:
+                trail_extreme = float(entry)
             self.positions[sym] = {
                 "symbol": sym, "side": int(side), "entry": float(entry),
                 "qty": float(qty), "size": float(size), "sl": float(sl),
                 "daily_atr": float(daily_atr), "opened": float(opened),
                 "status": status or "open",
                 "remaining_qty": float(rem_qty), "remaining_size": float(rem_size),
-                "target": float(target),
+                "target": float(target), "sl_mult": float(sl_mult),
+                "trail_extreme": float(trail_extreme),
                 "partial_pnl": float(partial_pnl) if partial_pnl else 0.0,
             }
 
@@ -282,8 +306,9 @@ class PaperTracker:
         self.conn.execute(
             """INSERT INTO paper_positions
                (symbol, side, entry, qty, size, sl, daily_atr, opened, status,
-                unrealized_pnl, remaining_qty, remaining_size, target, partial_pnl)
-               VALUES (?,?,?,?,?,?,?,?,'open',0,?,?,?,0)
+                unrealized_pnl, remaining_qty, remaining_size, target, partial_pnl,
+                trail_extreme, sl_mult)
+               VALUES (?,?,?,?,?,?,?,?,'open',0,?,?,?,0,?,?)
                ON CONFLICT(symbol) DO UPDATE SET
                  side=excluded.side, entry=excluded.entry, qty=excluded.qty,
                  size=excluded.size, sl=excluded.sl, daily_atr=excluded.daily_atr,
@@ -291,19 +316,30 @@ class PaperTracker:
                  remaining_qty=excluded.remaining_qty,
                  remaining_size=excluded.remaining_size,
                  target=excluded.target, partial_pnl=0,
+                 trail_extreme=excluded.trail_extreme,
+                 sl_mult=excluded.sl_mult,
                  exit_price=NULL, exit_reason=NULL, pnl_usd=NULL, closed_at=NULL""",
             (pos["symbol"], pos["side"], pos["entry"], pos["qty"],
              pos["size"], pos["sl"], pos["daily_atr"], pos["opened"],
-             pos["remaining_qty"], pos["remaining_size"], pos["target"]))
+             pos["remaining_qty"], pos["remaining_size"], pos["target"],
+             pos["trail_extreme"], pos["sl_mult"]))
         self.conn.commit()
 
     def _mark_partial(self, pos, pnl):
         """Persist a 50% partial close: shrink remaining leg, SL to breakeven."""
         self.conn.execute(
             """UPDATE paper_positions SET status='partial', unrealized_pnl=0,
-               remaining_qty=?, remaining_size=?, sl=?, partial_pnl=? WHERE symbol=?""",
+               remaining_qty=?, remaining_size=?, sl=?, partial_pnl=?,
+               trail_extreme=? WHERE symbol=?""",
             (pos["remaining_qty"], pos["remaining_size"], pos["sl"], pnl,
-             pos["symbol"]))
+             pos.get("trail_extreme", pos["entry"]), pos["symbol"]))
+        self.conn.commit()
+
+    def _persist_trailing(self, pos):
+        """Persist the runner's trail extreme and effective stop."""
+        self.conn.execute(
+            "UPDATE paper_positions SET sl=?, trail_extreme=? WHERE symbol=?",
+            (pos["sl"], pos.get("trail_extreme", pos["entry"]), pos["symbol"]))
         self.conn.commit()
 
     def _update_unrealized(self, sym, pnl):
@@ -383,15 +419,7 @@ class PaperTracker:
     @staticmethod
     def _aligned_corr(cand_ret, other_ret):
         """Pearson correlation on timestamp-aligned returns (>=10 overlap)."""
-        if cand_ret is None or other_ret is None:
-            return None
-        joined = pd.concat(
-            [cand_ret.rename("cand"), other_ret.rename("other")],
-            axis=1, join="inner").dropna()
-        if len(joined) < 10:
-            return None
-        c = float(joined["cand"].corr(joined["other"]))
-        return c if np.isfinite(c) else None
+        return aligned_correlation(cand_ret, other_ret)
 
     @staticmethod
     def _correlation_veto(sym, side, other_sides, returns):
@@ -443,6 +471,16 @@ class PaperTracker:
         """
         if side not in (1, -1):
             return None
+        try:
+            entry_f = float(entry)
+            daily_atr_f = float(daily_atr)
+            sl_mult_f = (SL_DAILY_ATR if sl_mult is None else float(sl_mult))
+        except (TypeError, ValueError):
+            return None
+        if (not np.isfinite(entry_f) or entry_f <= 0
+                or not np.isfinite(daily_atr_f) or daily_atr_f <= 0
+                or not np.isfinite(sl_mult_f) or sl_mult_f <= 0):
+            return None
         for _ in range(3):
             with self._lock:
                 if self.halted:
@@ -483,19 +521,20 @@ class PaperTracker:
                                        if o != sym}
                 if current_other_sides != other_sides:
                     continue
-                entry_px = float(entry) * (1.0 + int(side) * SLIPPAGE_RATE)
+                entry_px = entry_f * (1.0 + int(side) * SLIPPAGE_RATE)
+                if not np.isfinite(entry_px) or entry_px <= 0:
+                    return None
                 qty = self.position_usd / entry_px
-                sl_mult = sl_mult or SL_DAILY_ATR
-                atr_band = sl_mult * daily_atr
-                sl = entry_px - atr_band if side == 1 else entry_px + atr_band
-                target = entry_px + atr_band if side == 1 else entry_px - atr_band
+                sl = calc_initial_stop(entry_px, side, daily_atr_f, sl_mult_f)
+                target = scale_out_target(entry_px, side, daily_atr_f, sl_mult_f)
                 pos = {
                     "symbol": sym, "side": side, "entry": entry_px, "qty": qty,
                     "size": self.position_usd, "sl": sl, "target": target,
-                    "daily_atr": daily_atr, "opened": time.time(),
+                    "daily_atr": daily_atr_f, "opened": time.time(),
                     "entry_bar_open_time": bar_open_time,
                     "status": "open", "partial_pnl": 0.0,
                     "remaining_qty": qty, "remaining_size": self.position_usd,
+                    "sl_mult": sl_mult_f, "trail_extreme": entry_px,
                 }
                 self.positions[sym] = pos
                 self._upsert_open(pos)
@@ -506,7 +545,7 @@ class PaperTracker:
         pos = self.positions.get(sym)
         if not pos:
             return 0.0
-        qty = pos.get("remaining_qty", pos["qty"])
+        qty = pos.get("remaining_qty") if pos.get("remaining_qty") is not None else pos["qty"]
         return (price - pos["entry"]) * qty * pos["side"]
 
     def _target_hit(self, pos, price):
@@ -587,10 +626,8 @@ class PaperTracker:
                 side = pos["side"]
                 sl = pos["sl"]
 
-                # 1. STOP LOSS on live current price only
-                sl_hit = ((side == 1 and close_px <= sl)
-                          or (side == -1 and close_px >= sl))
-                if sl_hit:
+                # 1. STOP LOSS on live current price only (stop-first)
+                if stop_breached(side, close_px, close_px, sl):
                     reason = "STOP LOSS"
                     pnl = self._close(sym, close_px, reason)
                     closures.append((sym, side, reason, pnl, close_px))
@@ -599,13 +636,11 @@ class PaperTracker:
                 # 2. FIRST TARGET -> bank 50%, stop to breakeven (current price)
                 if pos.get("status") == "open":
                     target = pos.get("target")
-                    if target is not None:
-                        target_hit = ((side == 1 and close_px >= target)
-                                      or (side == -1 and close_px <= target))
-                        if target_hit:
-                            pnl = self._partial_close(sym, close_px, pos)
-                            partials.append((sym, side, pnl, close_px))
-                            continue   # runner managed from next tick onwards
+                    if target is not None and target_reached(
+                            side, close_px, close_px, target):
+                        pnl = self._partial_close(sym, close_px, pos)
+                        partials.append((sym, side, pnl, close_px))
+                        continue   # runner managed from next tick onwards
 
                 # 3. REGIME FLIP (locked daily regime state change)
                 flip = (side == 1 and reg == "BEAR") or \
@@ -615,7 +650,58 @@ class PaperTracker:
                     pnl = self._close(sym, close_px, reason)
                     self._flip_cooldown[sym] = time.time()   # 1h no re-entry
                     closures.append((sym, side, reason, pnl, close_px))
+                    continue
+
+                # 4. No exit this tick: update post-entry extreme and trail stop
+                # from the fresh current_price only; effective from next tick.
+                self._update_trailing(sym, close_px)
             return closures, partials
+
+    def _update_trailing(self, sym, price):
+        """Update the runner's post-entry extreme and effective stop.
+
+        Uses only the fresh observation ``price``; callers invoke this AFTER
+        exit checks so the current observation affects the NEXT tick's stop.
+        Persisted so trailing state survives a restart.
+        """
+        with self._lock:
+            pos = self.positions.get(sym)
+            if not pos:
+                return
+            try:
+                px = float(price)
+                daily_atr = float(pos.get("daily_atr", 0.0) or 0.0)
+                sl_mult = float(pos.get("sl_mult", SL_DAILY_ATR) or SL_DAILY_ATR)
+                entry = float(pos["entry"])
+                side = int(pos["side"])
+            except (TypeError, ValueError):
+                return
+            if (not np.isfinite(px) or px <= 0 or not np.isfinite(entry)
+                    or not np.isfinite(daily_atr) or daily_atr <= 0
+                    or not np.isfinite(sl_mult) or sl_mult <= 0):
+                return
+            prev = pos.get("trail_extreme", entry)
+            try:
+                prev = float(prev)
+            except (TypeError, ValueError):
+                prev = entry
+            extreme = max(prev, px) if side == 1 else min(prev, px)
+            init_stop = calc_initial_stop(entry, side, daily_atr, sl_mult)
+            partial_taken = pos.get("status") == "partial"
+            new_sl = effective_stop(
+                side, entry, init_stop, extreme, daily_atr,
+                partial_taken=partial_taken,
+                trail_atr=TRAIL_DAILY_ATR,
+                activate_atr=TRAIL_ACTIVATE_ATR)
+            old_sl = float(pos.get("sl", new_sl))
+            # Stop never loosens.
+            new_sl = max(old_sl, new_sl) if side == 1 else min(old_sl, new_sl)
+            changed = ((extreme != prev)
+                       or not np.isclose(new_sl, old_sl, rtol=0.0, atol=1e-12))
+            pos["trail_extreme"] = float(extreme)
+            pos["sl"] = float(new_sl)
+            if changed:
+                self._persist_trailing(pos)
 
     def _leg_pnl(self, pos, qty, exit_px):
         """Net P&L of a leg: adverse exit slippage + both-side taker fees."""
@@ -630,11 +716,14 @@ class PaperTracker:
     def _partial_close(self, sym, price, pos):
         """Bank profit on 50% of the position and move SL to breakeven."""
         with self._lock:
-            half_qty = pos["qty"] / 2.0
-            half_size = pos["size"] / 2.0
+            frac = float(SCALE_OUT_FRACTION)
+            cur_qty = float(pos.get("remaining_qty") if pos.get("remaining_qty") is not None else pos["qty"])
+            cur_size = float(pos.get("remaining_size", pos["size"]))
+            half_qty = cur_qty * frac
+            half_size = cur_size * frac
             pnl, exit_fill = self._leg_pnl(pos, half_qty, float(price))
-            pos["remaining_qty"] = half_qty
-            pos["remaining_size"] = half_size
+            pos["remaining_qty"] = cur_qty - half_qty
+            pos["remaining_size"] = cur_size - half_size
             pos["sl"] = pos["entry"]          # trailing stop -> breakeven
             pos["status"] = "partial"
             pos["partial_pnl"] = pnl
@@ -652,6 +741,9 @@ class PaperTracker:
                 "closed": now, "partial": True, "partial_pnl": pnl,
                 "total_pnl": pnl,
             })
+            # Runner trailing starts from the current price observation; the
+            # stop update is persisted and takes effect on the next tick.
+            self._update_trailing(sym, float(price))
             return pnl
 
     def _close(self, sym, price, reason, fill=None):
@@ -661,7 +753,7 @@ class PaperTracker:
             if not pos:
                 return 0.0
             fill_px = float(fill if fill is not None else price)
-            qty = pos.get("remaining_qty", pos["qty"])
+            qty = pos.get("remaining_qty") if pos.get("remaining_qty") is not None else pos["qty"]
             pnl, exit_fill = self._leg_pnl(pos, qty, fill_px)
             self.positions.pop(sym)
             self.realized += pnl

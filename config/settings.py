@@ -48,7 +48,9 @@ EXEC_RSI_LONG = 35        # 5M RSI drop threshold for LONG pullback entry
 EXEC_RSI_SHORT = 65       # 5M RSI spike threshold for SHORT pullback entry
 EXEC_EMA = 20             # 5M EMA(20) = pullback touch level
 EXEC_SL_DAILY_ATR = 1.5   # SL = 1.5x DAILY ATR (give the daily trend room)
+EXEC_SCALE_OUT_FRACTION = 0.5  # bank 50% at entry +/- SL band; runner stays open
 EXEC_TRAIL_DAILY_ATR = 2.0  # trail 2x DAILY ATR behind post-entry HH/LL
+EXEC_TRAIL_ACTIVATE_ATR = 2.0  # enable trail after 2x DAILY ATR favorable excursion
 EXEC_REGIME_STRONG_ATR = 1.0  # Agent1: price must be > 1 Daily ATR from EMA20
 EXEC_ATR_EXPAND_MIN = 0.8     # Agent3: veto if Daily ATR ratio < 0.8 (shrinking)
 EXEC_CONSENSUS = 0.65
@@ -109,6 +111,7 @@ PAPER_START_BALANCE = 10_000.0  # paper equity reference for session metrics
 PAPER_SCAN_SECONDS = 5         # 5M scan cadence (spec: every 5 seconds)
 DAILY_REFRESH_SECONDS = 4 * 3600   # 1D regime refresh cadence for paper_trader (every 4 hours)
 REGIME_LOCK_SECONDS = 3600     # web engine: locked daily regime recompute cadence (1 hour)
+REGIME_FLIP_COOLDOWN = 3600    # tracker/paper_trader: no re-entry after a regime-flip exit (1 hour)
 PAPER_CIRCUIT_BREAKER_USD = -50.0  # halt paper session below this daily P&L
 PAPER_SL_DAILY_ATR = 1.5       # SL = 1.5 x DAILY ATR (same as backtest exit)
 PAPER_SLIPPAGE_RATE = BASE_SLIPPAGE  # assumed market-order slippage in paper fills
@@ -150,8 +153,9 @@ MARKET_DATA_MAX_BAR_AGE_SECONDS = 900
 # Phase 16: research-conditioned risk filters (entry vetoes only, config-gated)
 # ---------------------------------------------------------------------------
 # Master switch: enabled after walk-forward validation (scripts/run_phase16.py):
-# baseline 35 trades / +4.49% / PF 1.366 / DD -7.43% vs filtered 29 trades /
-# +8.66% / PF 1.923 / DD -6.08% (real cached 5m data + real funding history).
+# baseline 32 trades / -2.14% / PF 0.75 / DD -7.13% vs filtered 28 trades /
+# +1.34% / PF 1.141 / DD -5.27% (real cached 5m data + real funding history,
+# unified scale-out/trailing execution model).
 # Set False to restore exact Phase 11/14.2 baseline behavior.
 PHASE16_ENABLED = True
 # Funding-regime alignment: withdraw new LONG entries when the latest Binance

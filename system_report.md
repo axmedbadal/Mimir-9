@@ -24,12 +24,12 @@ markets. It was built in discrete phases (1 → 14.2), each adding a layer:
 | 11 | **Final strategy**: Institutional Execution Model (Daily ALPHA / 5M EXEC) |
 | 12 | Live paper deployment (no council) vs Binance USDT-M TESTNET or SIM |
 | 13 | Web dashboard (FastAPI + WebSocket + self-hosted charts), paper persistence |
-| 14 | Scale-out & trailing stop: 50% partial close, SL to breakeven, runner |
+| 14 | Unified scale-out & trailing-stop execution: 50% partial close at entry ± `sl_mult` × Daily ATR, breakeven runner, 2× Daily ATR trail after 2× ATR favorable excursion |
 | 14.1 | **Whipsaw fix**: locked daily regime + 1h flip cooldown |
 | 14.2 | **Risk hardening**: portfolio limits (concurrency/correlation), vol-conditioned execution, drawdown halts, dead-code removal |
 | 15 | **Market Intelligence & Research layer** (read-only, versioned evidence/context API + dashboard panel; no orders/mutations) |
 | 16 | **Research-conditioned entry risk filters** (`risk/research_filters.py`, config-gated; funding-regime alignment walk-forward validated and enabled; optional live liquidation-cascade veto off by default; entry vetoes only, never signals/resizes/exits) |
-| Hardening | Causal macro alignment, shared execution rules, corrected paper/backtest accounting, chronological purged ML split, test suite |
+| Hardening | Phase A/C6 closed-bar live signals + stale-data guards; unified execution model shared by backtest/tracker/paper trader; tick-only exits; fetcher page-size/cache-key and iterative portfolio-constraint fixes; chronological purged ML split; pinned dependencies + CI |
 
 **Scope note:** the Phase 11/14.x live and backtest pipeline is the production path. The
 Phase 1–10 HMM, Council, and Oracle components remain in the repository as research/legacy
@@ -45,14 +45,25 @@ gating, or Oracle gating.
 - **Vol-conditioned mode (Phase 14.2):** when Daily ATR% is in the top 20% of its rolling
   20-day distribution (computed on closed daily candles), RSI triggers widen to 30/70 and
   the stop multiplier widens from 1.5× to 2.0× Daily ATR.
-- **Exit:** no time stop; hold while the daily regime is intact; SL at entry ∓ 1.5× Daily ATR
-  (2.0× in high-vol mode); trail 2× Daily ATR behind the post-entry high/low.
-- **Phase 14:** when price first reaches entry ± the configured stop band, **50% is banked**
-  and SL moves to breakeven; the remaining 50% runner closes on SL or daily-regime flip.
-- **Portfolio limits (Phase 14.2):** max 2 concurrent positions, correlation veto > 0.7
-  (same-direction exposure), −5% daily halt, −15% peak-to-trough max-DD halt.
-- **Shared rules:** the daily regime, high-vol thresholds, and 5M trigger logic live in
-  `strategies/execution_rules.py` and are used by the backtest, web engine, and paper trader.
+- **Unified exit model (Phase 14):** no time stop; hold while the daily regime is intact.
+  Initial hard SL = entry ∓ `sl_mult` × Daily ATR (1.5× base / 2.0× high-vol). When price first
+  reaches entry ± `sl_mult` × Daily ATR, **50% is banked** (`EXEC_SCALE_OUT_FRACTION=0.5`) and the
+  runner's stop moves to breakeven. The runner trails `EXEC_TRAIL_DAILY_ATR` (2.0) × Daily ATR
+  behind its post-entry favorable extreme once excursion reaches `EXEC_TRAIL_ACTIVATE_ATR` (2.0) ×
+  Daily ATR, never worse than the initial stop (or breakeven after the partial). A daily-regime
+  flip closes the remainder.
+- **Portfolio limits (Phase 14.2):** max 2 concurrent positions, side-aware correlation veto > 0.7
+  (same-direction exposure), −5% daily halt, −15% peak-to-trough max-DD halt. The backtest enforces
+  these in an iterative fixed-point simulation; live paths enforce them before entry using
+  timestamp-aligned CLOSED 5m log-returns.
+- **Live vs backtest semantics:** the backtest bar simulation uses intrabar high/low with
+  stop-first conservative fill semantics; live tracker/paper trader evaluate ONLY fresh
+  `current_price` ticks (updating extreme/trailing stop after exit checks for the next tick).
+  Missing/invalid Daily ATR rejects entries (no synthetic fallback). Closed 5m/daily bars drive
+  signals; refresh failures mark data stale, never advance freshness timestamps, and block entries.
+- **Shared rules:** the daily regime, high-vol thresholds, and 5M trigger plus shared stop/target/
+  trailing/correlation helpers live in `strategies/execution_rules.py` and are used by the
+  backtest, web engine/tracker, and standalone paper trader.
 
 ---
 
@@ -61,8 +72,9 @@ gating, or Oracle gating.
 ```
 Mimir-9/
 ├── config/settings.py            # Central config (paths, params, fees, paper/risk settings)
-├── requirements.txt
-├── requirements-dev.txt          # + pytest for the test suite
+├── requirements.txt              # exact pinned runtime dependencies
+├── requirements-dev.txt          # + pinned pytest for the test suite
+├── .github/workflows/tests.yml   # CI: pinned install + smoke + offline pytest
 ├── .gitignore                    # data caches, models, logs, runtime SQLite DB
 ├── paper_trader.py               # Phase 12 standalone paper trader (testnet/sim)
 ├── system_report.md              # this file
@@ -74,7 +86,7 @@ Mimir-9/
 │   ├── regime.py                 # 2-state Gaussian HMM (legacy/research)
 │   └── microstructure.py         # 30+ feature matrix, causal macro/TF alignment, labels
 ├── strategies/
-│   ├── execution_rules.py        # Shared daily regime / high-vol / 5M trigger helpers
+│   ├── execution_rules.py        # Shared daily regime / high-vol / 5M trigger + unified execution helpers
 │   └── daily_trend_5m_exec.py    # Phase 11 vectorized signal generator (alpha/exec split)
 ├── intelligence/
 │   ├── market_intelligence.py    # Phase 15 pure read-only intelligence snapshot builder
@@ -96,10 +108,12 @@ Mimir-9/
 ├── tests/
 │   ├── conftest.py
 │   ├── test_microstructure.py    # macro causality
-│   ├── test_execution_rules.py   # shared rules + vectorized generator parity
-│   ├── test_paper_tracker.py     # accounting, gaps, persistence, halts
-│   ├── test_paper_trader.py      # SIM/testnet failure handling
-│   ├── test_backtest_and_ml.py   # lookahead, entry regime, purged split, dtype
+│   ├── test_execution_rules.py   # shared rules/helpers + vectorized generator parity
+│   ├── test_paper_tracker.py     # accounting, gaps, trailing persistence, halts
+│   ├── test_paper_trader.py      # SIM/testnet failure handling, unified exits, limits
+│   ├── test_backtest_and_ml.py   # lookahead, unified accounting, constraints, purged split
+│   ├── test_fetcher.py           # page-size cap and since cache key
+│   ├── test_research_filters.py  # Phase 16 filters, live guards, correlation fail-closed
 │   ├── test_intelligence.py      # read-only boundaries, evidence, unavailable data, diffs
 │   └── test_research_context.py  # public provider parsing, failures, cache TTL, snapshot feed
 ├── web/
@@ -132,8 +146,11 @@ Mimir-9/
 ## 3. Data Layer (`data/fetcher.py`)
 
 - **Source:** real Binance OHLCV via `ccxt` — *no synthetic data anywhere*.
-- `fetch_ohlcv()` paginates **forward** so it always lands the most recent N candles; caches to
-  CSV for 6 hours (`data/{SYMBOL}_{TF}_{LIMIT}.csv`).
+- `fetch_ohlcv()` paginates **forward** in requests of at most 1000 bars (`BINANCE_MAX_PAGE`) so
+  it always lands the most recent N candles; caches to CSV for 6 hours
+  (`data/{SYMBOL}_{TF}_{LIMIT}.csv`, plus `_since{epoch_ms}` when an explicit `since` is given).
+  The cache is checked only after resolving `since`, and an explicit `since` window never reuses
+  the rolling-window cache (or another `since` window's cache).
 - `fetch_funding_rates()` / `fetch_open_interest()` hit the swap endpoint best-effort; return
   `None` when unavailable (feature matrix handles the gap).
 - `load_multi_timeframe()` returns `{df: 5m primary, macro: 1d macro}`.
@@ -251,25 +268,39 @@ Agent rosters retained in the legacy module:
   causally on train+test warm-up and sliced to the test window. No HMM fitting is performed.
 - Every indicator at bar `i` uses data `≤ i`; signals evaluated on bar `i`, filled at bar `i` close
   with slippage. The daily macro columns used by the signal/exit logic are causally aligned (see §4).
-- **Look-ahead fixes:** trailing/chandelier stops test bar `i` using the excursion through bar
-  `i−1`; bar `i`'s high/low update `entry_hh`/`entry_ll` only **after** the exit check. Fixed SL/TP
-  and trailing gaps fill at the bar open (conservative).
-- **Fees (0.1% taker per side) + slippage model on every trade.** Results reported exactly as computed.
-- Correct SPOT accounting with signed units (+long/−short), compounding across folds.
-- Exit modes via `exit_cfg`:
-  - `trail_atr` style (Phase 9/11): initial SL = `sl_atr` × ATR (Phase 11 uses Daily ATR via
-    `atr_col=f_macro_atr14`, with per-bar `sl_atr_col=f_sl_atr_mult` for vol conditioning); stop to
-    breakeven after 2× ATR in favor, then trail 2× ATR behind prior HH/LL, and **regime_exit** on
-    daily-regime flip (`regime_col=f_daily_regime`, `time_stop=None`).
-  - fixed SL/TP (`sl_atr`/`tp_atr`) or default chandelier (22, 3.0) bounded by initial risk stop.
+- **Unified exit simulation (shared model):** when flat and a raw signal fires, entry fills at bar
+  close with slippage; the initial hard stop is `sl_mult` × Daily ATR (1.5× base / 2.0× high-vol,
+  `sl_atr_col=f_sl_atr_mult`). On a later bar, exits are checked in conservative order:
+  1. **stop first** — a bar whose low/high breaches the effective stop exits at the stop (or gap
+     open) with slippage;
+  2. **first target** — if untaken and the bar reaches entry ± `sl_mult` × Daily ATR, 50% is banked
+     at that target (slippage/fee applied to the partial leg) and the runner stop moves to
+     breakeven;
+  3. **daily-regime flip** (`regime_col=f_daily_regime`, `time_stop=None`) closes the remainder at
+     the bar close;
+  4. **trailing runner** — once favorable excursion reaches `be_atr` (2.0× Daily ATR), the runner
+     stop trails `trail_atr` (2.0× Daily ATR) behind the post-entry high/low extreme. The bar's
+     high/low updates the extreme only **after** the exit checks, so bar `i`'s excursion is never
+     used to trigger its own stop (look-ahead fix); the trailing stop never loosens.
+  A partial close sets `remaining_qty`/`remaining_size` and the runner continues; `Trade` records
+  `partial_taken/partial_price/partial_qty/partial_pnl_usd`, with all fees/slippage applied leg by
+  leg and compounded into account equity.
+- **Fees (0.1% taker per side) + slippage model on every leg.** Results reported exactly as computed.
+- Correct SPOT accounting with signed units (+long/−short), compounding across folds. The shared
+  stop/target/trailing helpers come from `strategies/execution_rules.py`, keeping the backtest
+  aligned with the web tracker and standalone paper trader.
+
 - **Vol-conditioned parity:** `strategies/daily_trend_5m_exec.generate_signals()` computes daily
   ATR% rolling quantiles on one observation per UTC day (native daily series, matching live
   `high_vol_thresholds`), expands flags back to 5M, adds `f_high_vol_mode` / `f_sl_atr_mult`, and
   applies shared 5M touch-trigger semantics (`low <= EMA20` long / `high >= EMA20` short).
-- **Portfolio constraints (Phase 14.2):** a first simulation pass produces candidate trades; a
-  constraint pass rejects entries that exceed `MAX_CONCURRENT_POSITIONS` or that have rolling
-  `CORR_RETURN_WINDOW` log-return correlation above `CORRELATION_VETO_THRESHOLD` with an open
-  same-direction position; a second constrained simulation produces final trades/equity.
+- **Portfolio constraints (Phase 14.2):** candidate trades from a simulation pass are screened by a
+  constraint pass that rejects entries exceeding `MAX_CONCURRENT_POSITIONS` or whose rolling
+  `CORR_RETURN_WINDOW` log-return correlation with an open same-direction position exceeds
+  `CORRELATION_VETO_THRESHOLD`. Removing entries opens slots for later candidates, so the engine
+  iterates simulate → reject → simulate to a **fixed point** (capped at 100 passes, raising
+  `RuntimeError` if it fails to converge). Correlation is computed from the full train+test frame
+  (`fmat_full`) so the rolling window is warm at the first test bar.
 - **Drawdown circuit breaker:** if the causal fold equity curve breaches `MAX_DD_HALT_PCT`
   (default −15%), the walk-forward halts and reports `halt_cause`.
 - Trade metadata: `entry_regime` is `BULL` / `BEAR` from `f_daily_regime`; `council_score` and
@@ -321,19 +352,35 @@ Standalone loop replicating the Phase 11 strategy against Binance:
   touch trigger (`bar_open_time` is the immutable closed-bar identity). The forming candle's last
   close is exposed only as `current_price` for tick-based exits. `_sl_mult` (1.5× or 2.0× Daily
   ATR) is applied in `_open`.
-- 10 USDT notional; SL = entry ∓ `sl_mult` × Daily ATR; tick exit logic checks only the fresh
-  `current_price` (never historical bar open/high/low) against the stop, or exits on regime flip.
+- 10 USDT notional; SL = entry ∓ `sl_mult` × Daily ATR. Positions use the **shared unified exit
+  model**: `_manage_position` checks only the fresh `current_price` against the effective stop
+  first; when price first reaches entry ± `sl_mult` × Daily ATR it banks 50% and moves the runner
+  stop to breakeven; once favorable excursion reaches `EXEC_TRAIL_ACTIVATE_ATR` (2.0×) Daily ATR the
+  runner trails `EXEC_TRAIL_DAILY_ATR` (2.0×) Daily ATR behind its extreme (never loosening);
+  a daily-regime flip closes the remainder. Exit checks run before the extreme/stop update so a
+  single tick can never both extend the extreme and breach the stop it produces.
+- **Entry validation and ordering:** `_open` rejects a missing/invalid Daily ATR or `sl_mult`
+  (no synthetic `px * 0.03` fallback), enforces `MAX_CONCURRENT_POSITIONS`, blocks re-entry during
+  the 1-hour regime-flip cooldown after a flip exit (`REGIME_FLIP_COOLDOWN`), and applies the
+  side-aware 5m log-return correlation veto (`CORRELATION_VETO_THRESHOLD`, same-direction
+  correlated exposure vetoed; opposite-side offsets allowed). Correlation-fetch errors fail closed
+  (entry refused) and are logged.
 - **Freshness / dedupe:** scan failures mark the symbol stale without advancing timestamps or
   faking a fresh snapshot; stale or old closed bars block triggers and exit management. One entry
   attempt is allowed per `(symbol, closed 5m bar, direction)`. Phase 16 filter-blocked attempts
   consume that bar's claim; a new attempt needs a new closed bar.
 - **Modes:** `TESTNET` (BINANCE_TESTNET_API_KEY/SECRET env vars → real testnet futures orders via
   ccxt, STOP_MARKET reduce-only orders) or `SIM` (no keys → local fills with adverse entry/exit
-  slippage `PAPER_SLIPPAGE_RATE` and both-side `FEE_RATE`).
+  slippage `PAPER_SLIPPAGE_RATE` and both-side `FEE_RATE`). Order quantities and prices are rounded
+  with the exchange's precision helpers (`amount_to_precision`/`price_to_precision`) when available
+  and rejected if non-finite/non-positive.
 - **Failure handling:** an entry failure is not tracked; a failed SL placement attempts an
   emergency reduce-only market close and rolls back the entry, or tracks the naked position if the
   emergency close also fails. A failed close keeps the position tracked and leaves the SL intact
-  (close order is placed before canceling the SL).
+  (close order is placed before canceling the SL). Live SL cancel/replace retries every tick while
+  live (no-op when the exchange STOP_MARKET already matches): a failed cancel is logged and aborts
+  the replacement so duplicate reduce-only stops are not placed, and a failed placement clears
+  `sl_order_id` for the next tick.
 - Circuit breaker: at paper daily P&L ≤ −$50, flatten open positions and block new entries; a daily
   halt resets on the next UTC day. Positions are still checked for regime flip/SL exits even while
   halted by the daily breaker.
@@ -377,16 +424,23 @@ uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 
 ### 13.2 Tracker (`web/core/tracker.py`) — Phase 14 scale-out & trailing stop
 
-- One position per symbol, 10 USDT notional; entry filled with adverse slippage. SL/target band =
-  `sl_mult` × Daily ATR (1.5× base / 2.0× high-vol, passed from the engine).
+- **Shared unified exit model:** initial SL = entry ∓ `sl_mult` × Daily ATR (1.5× base / 2.0×
+  high-vol, passed from the engine). At entry ± `sl_mult` × Daily ATR the tracker banks 50%
+  (`remaining_qty/remaining_size`, `partial_pnl`) and moves the runner stop to **breakeven**; once
+  favorable excursion reaches `EXEC_TRAIL_ACTIVATE_ATR` (2.0×) Daily ATR the runner trails
+  `EXEC_TRAIL_DAILY_ATR` (2.0×) Daily ATR behind its post-entry extreme, never looser than the
+  initial stop (or breakeven). A regime flip closes the remainder. Stop/target/trailing/correlation
+  math is shared with the backtest and standalone paper trader via `strategies/execution_rules.py`.
 - **Accounting mirrors the backtest assumptions:** `settings.FEE_RATE` charged on BOTH entry and
-  exit legs, plus `PAPER_SLIPPAGE_RATE` adverse slippage on entry and exit fills.
+  exit legs (including each partial leg), plus `PAPER_SLIPPAGE_RATE` adverse slippage on entry and
+  exit fills. `Trade` rows record partial-leg metadata (`partial_taken/partial_price/partial_qty/
+  partial_pnl_usd`) and `metrics()` counts a full trade once using `total_pnl` (partial + runner).
 - **Tick-based stops/targets:** `manage()` evaluates ONLY the fresh live `current_price` from
   engine state (never historical bar open/high/low, so a 5s poll cannot replay an old candle's
-  wick). Stops/targets fill at `current_price`; stale snapshots are skipped entirely (no exits
-  priced during a data outage). First target banks 50% and moves SL to **breakeven**
-  (`remaining_qty/remaining_size`, `partial_pnl`); then regime flip closes the runner. Closed-bar
-  excursion/gap-fill simulation remains in the backtest engine only.
+  wick). Exits check stop first, then first target, then regime flip; the extreme/trailing stop is
+  updated after those checks for the next tick. Stale snapshots are skipped entirely (no exits
+  priced during a data outage). Closed-bar excursion/gap-fill simulation remains in the backtest
+  engine only.
 - **Entry vetoes:** halted session, symbol already open, 1-hour regime-flip cooldown (restored
   from persisted history on restart), `MAX_CONCURRENT_POSITIONS`, and side-aware correlation veto
   using CLOSED 5m log-returns timestamp-aligned on a common UTC index (≥10 overlap, threshold
@@ -399,8 +453,9 @@ uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 - **Persistence:** `paper_positions` (open/partial/closed state), `paper_trades` (closed and
   partial leg history), and `paper_meta` (peak equity, UTC day/day-start equity, halt flags/reason).
   On startup the tracker reloads open/partial positions, closed trade history, realized P&L, peak
-  equity, halt state, and cooldowns; legacy rows are seeded/migrated (dedicated columns/tables so
-  the existing backtest schema is untouched). Uses `RLock` and `check_same_thread=False`.
+  equity, halt state, cooldowns, and trailing state (`trail_extreme`/`sl_mult`); legacy rows are
+  seeded/migrated (dedicated columns/tables so the existing backtest schema is untouched). Uses
+  `RLock` and `check_same_thread=False`.
 - **Halts:** daily P&L is scoped to the UTC day (day-start equity persisted). Circuit breakers
   (Phase 14.2): ≤ −$50 daily USD, ≤ −5% daily, ≤ −15% peak-to-trough drawdown. Halted sessions
   still manage/flatten open positions; daily halts reset next UTC day, max-DD halts persist.
@@ -422,9 +477,11 @@ uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 
 - Background loop (`lifespan` task) runs `_run_tick()` every 5 s: refresh engine (in a worker
   thread) → paper cycle (open only when state is fresh and not daily-stale with valid
-  `current_price`/`bar_open_time`, claim the closed bar per direction, apply Phase 16 filters,
-  `manage()`, metrics, active positions; also in a worker thread) → log closures/partials →
-  concurrent WebSocket broadcast via `asyncio.gather`.
+  `current_price`/`bar_open_time` and a finite positive `daily_atr14`, claim the closed bar per
+  direction, apply Phase 16 filters, `manage()`, metrics, active positions; also in a worker
+  thread) → log closures/partials → concurrent WebSocket broadcast via `asyncio.gather`. A
+  missing/invalid Daily ATR rejects the entry without consuming the bar claim and without any
+  synthetic fallback (the old `px * 0.03` fallback was removed).
 - `/api/partial/{symbol}` and `/api/close/{symbol}` reject stale market data and price fills from
   the fresh `current_price` only.
 - The first background tick is guarded like subsequent ticks so a startup outage cannot kill the
@@ -528,18 +585,20 @@ output. With the master switch off, behavior is identical to the existing system
 
   | Metric | Baseline | Phase 16 funding alignment |
   |--------|----------|----------------------------|
-  | trades | 33 | 29 |
-  | total return | -1.80% | +1.65% |
-  | max drawdown | -7.30% | -5.74% |
-  | profit factor | 0.785 | 1.173 |
-  | win rate | 45.45% | 44.83% |
-  | expectancy R | 0.031 | 0.126 |
-  | SQN | 0.24 | 0.85 |
+  | trades | 32 | 28 |
+  | total return | -2.14% | +1.34% |
+  | max drawdown | -7.13% | -5.27% |
+  | profit factor | 0.75 | 1.141 |
+  | win rate | 46.88% | 46.43% |
+  | expectancy R | 0.008 | 0.104 |
+  | SQN | 0.07 | 0.79 |
 
+  Filtered blocked-bar counts: SOL 668, XRP 532, ADA 439, XLM 538 (cached real 5m data +
+  real settled funding history, unified scale-out/trailing execution model).
   Because it passed the walk-forward comparison (higher return/PF/expectancy/SQN with lower
   drawdown), the funding-alignment filter is enabled by default (`PHASE16_ENABLED=True`); setting
-  it to `False` restores the exact baseline. Caveat: the validation window has 29 filtered trades,
-  so this remains a modest-sample result.
+  it to `False` restores the exact baseline. Caveat: the validation window has only 28 filtered
+  trades, so this remains a modest-sample result.
 - **Phase 11 baseline runner:** `scripts/run_phase11.py` passes an explicit
   `BASELINE_FILTER = {"enabled": False}` to `WalkForwardBacktest`, so the raw Phase 11/14.2
   baseline stays filter-free even while `PHASE16_ENABLED=True`.
@@ -553,7 +612,7 @@ output. With the master switch off, behavior is identical to the existing system
 | Symbols | `SOL/USDT`, `XRP/USDT`, `ADA/USDT`, `XLM/USDT` |
 | Timeframes | primary `5m`, macro `1d` |
 | Indicators | BB(20, 2), ATR(10), RSI(14), EMA set [8,21,50,100,200], macro EMA 50/200 |
-| Phase 11 | `DAILY_EMA=20`, `DAILY_ATR_PERIOD=14`, `EXEC_RSI_LONG=35`, `EXEC_RSI_SHORT=65`, `EXEC_EMA=20`, `EXEC_SL_DAILY_ATR=1.5`, `EXEC_TRAIL_DAILY_ATR=2.0`, `EXEC_CONSENSUS=0.65` |
+| Phase 11 | `DAILY_EMA=20`, `DAILY_ATR_PERIOD=14`, `EXEC_RSI_LONG=35`, `EXEC_RSI_SHORT=65`, `EXEC_EMA=20`, `EXEC_SL_DAILY_ATR=1.5`, `EXEC_SCALE_OUT_FRACTION=0.5`, `EXEC_TRAIL_DAILY_ATR=2.0`, `EXEC_TRAIL_ACTIVATE_ATR=2.0`, `EXEC_CONSENSUS=0.65` |
 | Phase 14.2 vol-conditioned | `ATR_HIGHVOL_LOOKBACK=20`, `ATR_HIGHVOL_QUANTILE=0.80`, `ATR_HIGHVOL_WINDOW_5M=5760` (legacy grid constant), `EXEC_RSI_LONG_HIGHVOL=30`, `EXEC_RSI_SHORT_HIGHVOL=70`, `EXEC_SL_DAILY_ATR_HIGHVOL=2.0` |
 | Portfolio / halts | `MAX_CONCURRENT_POSITIONS=2`, `CORRELATION_VETO_THRESHOLD=0.7`, `CORR_RETURN_WINDOW=20`, `DAILY_HALT_PCT=-0.05`, `MAX_DD_HALT_PCT=-0.15` |
 | Oracle (research) | `LOOKBACK=10`, horizon 6, `d_model=64`, `nhead=4`, `d_ff=128`, `drop=0.4`, 2 layers, 200 epochs, patience 10, chronological purged split |
@@ -563,7 +622,7 @@ output. With the master switch off, behavior is identical to the existing system
 | Phase 16 entry filters | `PHASE16_ENABLED=True` (enabled after walk-forward validation; set `False` to restore exact baseline), `PHASE16_FUNDING_FILTER_ENABLED=True`, `PHASE16_FUNDING_LONG_MIN=0.0`, `PHASE16_FUNDING_SHORT_MAX=0.0`, `PHASE16_LIQUIDATION_FILTER_ENABLED=False` (live-only, unvalidated), `PHASE16_LIQUIDATION_CASCADE_USD=5000000` |
 | Fees/costs | `FEE_RATE=0.001` (0.1% taker/side), `BASE_SLIPPAGE=0.0005`, `PAPER_SLIPPAGE_RATE=0.0005` |
 | Paper (Phase 12) | `PAPER_POSITION_USD=10`, start $10k, scan 5 s, daily regime 4 h, breaker −$50 |
-| Phase 14/14.1 | `PAPER_SL_DAILY_ATR=1.5`, `REGIME_FLIP_COOLDOWN=3600` (tracker), `REGIME_LOCK_SECONDS=3600`, `DAILY_REFRESH_SECONDS=14400` |
+| Phase 14/14.1 | `PAPER_SL_DAILY_ATR=1.5`, `REGIME_FLIP_COOLDOWN=3600` (web tracker + paper trader), `REGIME_LOCK_SECONDS=3600`, `DAILY_REFRESH_SECONDS=14400` |
 | Live data freshness | `MARKET_DATA_STALE_SECONDS=60`, `MARKET_DATA_MAX_BAR_AGE_SECONDS=900` |
 
 ---
@@ -571,9 +630,8 @@ output. With the master switch off, behavior is identical to the existing system
 ## 16. How to Run
 
 ```bash
-# install
-pip install -r requirements.txt
-pip install -r requirements-dev.txt   # for pytest
+# install (exact pinned versions; requirements-dev adds pytest)
+pip install -r requirements-dev.txt
 
 # import / smoke check (fast)
 python scripts/run_all.py --smoke
@@ -599,9 +657,15 @@ python paper_trader.py --once
 # live web dashboard
 uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 
-# tests (offline, temporary SQLite DBs, no network)
-python -m pytest -q -W ignore
+# tests (offline, temporary SQLite DBs, no network; also run in GitHub Actions CI)
+python -m pytest -q -p no:cacheprovider -W ignore
 ```
+
+CI (`.github/workflows/tests.yml`) installs the pinned requirements, runs `scripts/run_all.py --smoke`,
+and runs the offline pytest suite on push/pull request. Runtime pins live in `requirements.txt`
+(`ccxt==4.1.100`, `pandas==2.0.3`, `numpy==1.26.4`, `torch==2.2.2`, `scipy==1.14.0`,
+`hmmlearn==0.3.3`, `rich==13.7.1`, `fastapi==0.111.0`, `uvicorn[standard]==0.48.0`,
+`websockets==11.0.3`, `requests==2.32.5`); `requirements-dev.txt` adds `pytest==8.3.3`.
 
 ---
 
@@ -614,7 +678,12 @@ d6cc839  Phase 13.3-13.8: self-hosted charts, paper persistence, indicator stack
 51a3114  Phase 13: Web Dashboard - FastAPI + TradingView, chart fix, live positions & P&L
 9922219  Phase 12: Live Paper Deployment
 6f5d2d6  Phase 11: Institutional Execution Model - daily alpha + 5M pullback execution
+1d51429  Phase A: closed-bar live signals, tick-only exits, stale-data guards
 ```
+
+Working-tree follow-up (committed as the review remediation): unified execution model shared by
+backtest/tracker/paper trader, data-layer fetcher fixes, iterative portfolio constraints, Phase 16
+revalidation, and testnet/dependency/CI hardening.
 
 `tracking/mimir.db` (and its journal/WAL/SHM files), data caches, models, and logs are runtime
 artifacts ignored by git.
@@ -626,18 +695,25 @@ artifacts ignored by git.
 - Open positions, closed/partial trade history, realized P&L, metrics, peak equity, and halt flags
   survive server restarts via SQLite (`paper_positions`, `paper_trades`, `paper_meta`). Only the
   in-memory `TRADE_SIGNALS` display log resets on restart.
-- There is **no take-profit** beyond the Phase 14 50% bank; the runner rides until breakeven SL or
-  regime flip. Live/paper tick exits evaluate only the fresh `current_price`; historical
-  closed-bar wicks cannot trigger live exits. The backtest still simulates intrabar high/low paths
-  on bars (conservative stop-first, gap-open fills) and applies both-side fees/slippage.
+- There is **no take-profit** beyond the Phase 14 50% bank at entry ± `sl_mult` × Daily ATR; the
+  runner's stop moves to breakeven, then trails 2× Daily ATR behind its extreme once 2× ATR in
+  favor, and rides until the trailing/initial stop or regime flip. Live/paper tick exits evaluate
+  only the fresh `current_price`; historical closed-bar wicks cannot trigger live exits. The
+  backtest still simulates intrabar high/low paths on bars (stop-first conservative fills,
+  gap-open fills) and applies both-side fees/slippage per leg.
 - Market-data failures mark state stale (zero `signal`, explicit `stale_reason`) without advancing
   `updated`/`last_market_data_at`; entries and tick exit management are blocked/skipped while
-  stale or when the latest closed 5m bar exceeds `MARKET_DATA_MAX_BAR_AGE_SECONDS`. Live entries
-  are deduped per `(symbol, closed 5m bar, side)` and use `bar_open_time` as the immutable
-  closed-bar identity. `paper_trader.py` applies the same closed-bar, freshness, and dedupe rules.
+  stale or when the latest closed 5m bar exceeds `MARKET_DATA_MAX_BAR_AGE_SECONDS`. Missing or
+  invalid Daily ATR / SL multiplier rejects entries on both the web and paper-trader paths (no
+  synthetic fallback). Live entries are deduped per `(symbol, closed 5m bar, side)` and use
+  `bar_open_time` as the immutable closed-bar identity. `paper_trader.py` applies the same
+  closed-bar, freshness, and dedupe rules.
 - Live correlation vetoes align CLOSED 5m log-returns on UTC timestamps and are side-aware
   (same-direction correlated exposure vetoed; opposite-side offsets allowed); market data is
   fetched outside the tracker lock and entry limits are revalidated under the lock.
+  `paper_trader.py` applies the same side-aware veto and fails closed on correlation-fetch errors;
+  the backtest iterates portfolio constraints to a fixed point and computes rolling correlation
+  from the full train+test frame so the warm-up is complete.
 - The active backtest does not use HMM, Council, or Oracle gating; those layers remain legacy
   research code. `models/oracle.pt` is stale and unused by the live path.
 - The live engine/tracker run on public spot data; paper only — no real orders are ever placed
@@ -658,11 +734,15 @@ artifacts ignored by git.
 - Phase 16 research-conditioned entry vetoes are config-gated and layered on top of the active
   Phase 11/14.2 rules: funding-regime alignment withdraws new LONGs on negative funding and new
   SHORTs on positive funding; exits/stops/sizing/portfolio limits/circuit breakers are unchanged.
-  It is enabled after a walk-forward comparison against baseline on fresh real data + real
-  settled Binance funding history (29 vs 33 trades, +1.65% vs -1.80% return, PF 1.173 vs 0.785,
-  max DD -5.74% vs -7.30%); set `PHASE16_ENABLED=False` to restore the exact baseline. Missing
-  funding data fails open. The live-only liquidation-cascade veto is disabled by default because
-  no keyless historical liquidation tape exists to validate it. `scripts/run_phase11.py`
-  explicitly disables filters (`BASELINE_FILTER={"enabled": False}`) for raw baseline runs.
+  It is enabled after a walk-forward comparison against baseline on real cached data + real
+  settled Binance funding history with the unified execution model (28 vs 32 trades, +1.34% vs
+  -2.14% return, PF 1.141 vs 0.75, max DD -5.27% vs -7.13%); set `PHASE16_ENABLED=False` to
+  restore the exact baseline. Missing funding data fails open. The live-only liquidation-cascade
+  veto is disabled by default because no keyless historical liquidation tape exists to validate
+  it. `scripts/run_phase11.py` explicitly disables filters (`BASELINE_FILTER={"enabled": False}`)
+  for raw baseline runs.
+- `data/fetcher.py` paginates in pages of at most 1000 bars and includes an explicit `since` in the
+  cache key so different historical windows never alias each other. Dependencies are pinned exactly
+  in `requirements.txt`/`requirements-dev.txt`; CI runs the smoke check and offline tests.
 - Tests use temporary SQLite databases and avoid network calls; cached data under `data/` may be
   stale, so offline validation should read cached CSVs directly rather than invoking a fetch.

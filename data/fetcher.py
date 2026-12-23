@@ -34,16 +34,7 @@ def fetch_ohlcv(symbol, timeframe=settings.TIMEFRAME, limit=settings.OHLCV_LIMIT
     if limit is None or limit <= 0:
         raise ValueError("limit must be a positive integer")
 
-    cache_path = os.path.join(settings.DATA_DIR, f"{symbol.replace('/', '_')}_{timeframe}_{limit}.csv")
-    if cache and os.path.exists(cache_path):
-        try:
-            df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
-            if time.time() - os.path.getmtime(cache_path) < 6 * 3600 and len(df):
-                return df
-        except (OSError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as e:
-            print(f"[fetcher] ignoring unreadable cache {cache_path}: {type(e).__name__} {e}")
-
-    ex = _new_exchange()
+    explicit_since = since is not None
     # candle interval in ms for the requested timeframe
     parts = list(map(int, re.findall(r"[0-9]+(?=[smhdwMy])", timeframe)))
     unit = timeframe[-1]
@@ -54,9 +45,23 @@ def fetch_ohlcv(symbol, timeframe=settings.TIMEFRAME, limit=settings.OHLCV_LIMIT
         now_ms = int(time.time() * 1000)
         since = now_ms - (limit + 100) * candle_ms  # request a bit extra past the window
 
+    since_key = f"_since{int(since)}" if explicit_since else ""
+    cache_path = os.path.join(
+        settings.DATA_DIR,
+        f"{symbol.replace('/', '_')}_{timeframe}_{limit}{since_key}.csv")
+    if cache and os.path.exists(cache_path):
+        try:
+            df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
+            if time.time() - os.path.getmtime(cache_path) < 6 * 3600 and len(df):
+                return df
+        except (OSError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as e:
+            print(f"[fetcher] ignoring unreadable cache {cache_path}: {type(e).__name__} {e}")
+
+    ex = _new_exchange()
     all_rows = []
     current_since = int(since)
-    page = 1500
+    # Binance spot/futures klines cap: limit per request must be <= 1000.
+    page = min(1000, int(limit))
     max_pages = (limit + page - 1) // page + 5
     for _ in range(max_pages):
         if len(all_rows) >= limit:

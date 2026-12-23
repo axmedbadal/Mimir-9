@@ -59,6 +59,44 @@ def test_execution_signal_touch_and_thresholds():
     assert execution_signal(BEAR, 70.0, 99.0, 99.5, 100.0)[0] == 0
 
 
+def test_execution_helpers_stop_target_trail_and_correlation():
+    from strategies.execution_rules import (
+        initial_stop, scale_out_target, update_extreme, effective_stop,
+        stop_breached, target_reached, aligned_correlation,
+    )
+    assert initial_stop(100.0, 1, 2.0, 1.5) == pytest.approx(97.0)
+    assert initial_stop(100.0, -1, 2.0, 1.5) == pytest.approx(103.0)
+    assert scale_out_target(100.0, 1, 2.0, 1.5) == pytest.approx(103.0)
+    assert scale_out_target(100.0, -1, 2.0, 1.5) == pytest.approx(97.0)
+
+    ext = update_extreme(1, 100.0, 104.0)
+    assert ext == 104.0 and update_extreme(1, ext, 103.0) == 104.0
+    ext_s = update_extreme(-1, 100.0, 96.0)
+    assert ext_s == 96.0 and update_extreme(-1, ext_s, 99.0) == 96.0
+
+    # Not activated below 2x ATR favorable excursion -> initial stop.
+    assert effective_stop(1, 100.0, 97.0, 103.0, 2.0,
+                          trail_atr=2.0, activate_atr=2.0) == pytest.approx(97.0)
+    # Activated: trail 2x ATR behind the extreme, floored at breakeven after partial.
+    assert effective_stop(1, 100.0, 97.0, 106.0, 2.0,
+                          partial_taken=True, trail_atr=2.0,
+                          activate_atr=2.0) == pytest.approx(102.0)
+    assert effective_stop(-1, 100.0, 103.0, 94.0, 2.0,
+                          partial_taken=True, trail_atr=2.0,
+                          activate_atr=2.0) == pytest.approx(98.0)
+    assert stop_breached(1, 96.0, 101.0, 97.0) is True
+    assert stop_breached(1, 98.0, 101.0, 97.0) is False
+    assert stop_breached(-1, 99.0, 104.0, 103.0) is True
+    assert target_reached(1, 99.0, 104.0, 103.0) is True
+    assert target_reached(-1, 96.0, 101.0, 97.0) is True
+
+    idx = pd.date_range("2026-01-01", periods=12, freq="5min", tz="UTC")
+    a = pd.Series(list(range(12)), index=idx, dtype=float)
+    assert aligned_correlation(a, a) == pytest.approx(1.0)
+    assert aligned_correlation(a.iloc[:9], a.iloc[:9]) is None
+    assert aligned_correlation(a, pd.Series(dtype=float)) is None
+
+
 def _synthetic_features(days=25, bars_per_day=288):
     rng = np.random.RandomState(7)
     n = days * bars_per_day

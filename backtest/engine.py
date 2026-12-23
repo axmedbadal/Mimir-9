@@ -24,6 +24,10 @@ import re
 from config import settings
 from features.microstructure import compute_feature_matrix
 from strategies.daily_trend_5m_exec import generate_signals
+from strategies.execution_rules import (
+    initial_stop as calc_initial_stop,
+    scale_out_target, effective_stop, stop_breached, target_reached,
+)
 from features.indicators import atr
 from risk.research_filters import funding_blocked_indices, resolve_filter_config
 
@@ -45,7 +49,9 @@ class Trade:
                  "exit_price", "pnl_pct", "pnl_usd", "r_multiple",
                  "hold_candles", "exit_reason", "council_score", "ml_prob",
                  "signal_id", "entry_features_json", "entry_regime",
-                 "council_votes_json", "entry_idx", "exit_idx")
+                 "council_votes_json", "entry_idx", "exit_idx",
+                 "partial_taken", "partial_price", "partial_qty",
+                 "partial_pnl_usd")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -217,6 +223,11 @@ class WalkForwardBacktest:
         entry_atr = 0.0
         entry_sl_mult = 0.0
         atr_mult = settings.ATR_INIT_MULT  # initial risk: ATR * atr_mult (spec risk stage)
+        scale_target = 0.0
+        partial_taken = False
+        partial_pnl_usd = 0.0
+        partial_exit_price = None
+        partial_qty = 0.0
 
         def equity_now(px):
             return cash + units * px
@@ -235,35 +246,55 @@ class WalkForwardBacktest:
                 time_stop = self.exit_cfg.get("time_stop") if self.exit_cfg is not None else settings.TIME_STOP
                 time_hit = (time_stop is not None) and ((i - entry_idx) >= time_stop)
                 if self.exit_cfg is not None and "trail_atr" in self.exit_cfg:
-                    # asymmetric trend-following stop (Phase 9):
-                    # initial SL 2x ATR; once 2x ATR in favor stop -> breakeven,
-                    # then trail 3x ATR behind the post-entry HH/LL; 48h time exit.
-                    # The stop tested on bar i uses the excursion through bar i-1;
-                    # bar i's high/low only update entry_hh/entry_ll AFTER the
-                    # exit check below (no same-bar look-ahead).
+                    # Unified Phase 11/14 execution model on the DAILY ATR:
+                    # initial SL = entry -/+ sl_mult x Daily ATR; 50% scale-out
+                    # at entry +/- sl_mult x Daily ATR moves the stop to
+                    # breakeven; the runner trails trail_atr x Daily ATR behind
+                    # the post-entry extreme once be_atr x Daily ATR in favor,
+                    # never worse than the initial stop / breakeven.  Stops are
+                    # tested BEFORE the target each bar (stop-first conservative
+                    # fill); bar i's high/low update the extreme only AFTER the
+                    # exit checks so the same bar cannot rewind/fill its own
+                    # wick (no same-bar look-ahead).
                     atr_i = atr_series.iloc[i] if np.isfinite(atr_series.iloc[i]) else entry_atr
-                    sl_lvl = entry_price - entry_sl_mult * entry_atr
-                    if side == 1:
-                        activated = entry_hh >= entry_price + self.exit_cfg.get("be_atr", 2.0) * entry_atr
-                        if activated:
-                            trail = entry_hh - self.exit_cfg["trail_atr"] * atr_i
-                            stop = max(entry_price, trail, sl_lvl)   # breakeven floor + hard SL
+                    extreme = entry_hh if side == 1 else entry_ll
+                    stop = effective_stop(
+                        side, entry_price, initial_stop, extreme, atr_i,
+                        partial_taken=partial_taken,
+                        trail_atr=self.exit_cfg["trail_atr"],
+                        activate_atr=self.exit_cfg.get(
+                            "be_atr", settings.EXEC_TRAIL_ACTIVATE_ATR))
+                    if stop_breached(side, low.iloc[i], high.iloc[i], stop):
+                        exit_price = (min(stop, openp.iloc[i]) if side == 1
+                                      else max(stop, openp.iloc[i]))
+                        reason = "trailing_stop"
+                    if (exit_price is None and not partial_taken
+                            and scale_target > 0.0
+                            and target_reached(side, low.iloc[i], high.iloc[i],
+                                               scale_target)):
+                        if side == 1:
+                            raw_partial = max(scale_target, openp.iloc[i])
                         else:
-                            stop = sl_lvl
-                        if low.iloc[i] <= stop:
-                            exit_price = min(stop, openp.iloc[i])
-                            reason = "trailing_stop"
-                    else:
-                        sl_lvl = entry_price + entry_sl_mult * entry_atr
-                        activated = entry_ll <= entry_price - self.exit_cfg.get("be_atr", 2.0) * entry_atr
-                        if activated:
-                            trail = entry_ll + self.exit_cfg["trail_atr"] * atr_i
-                            stop = min(entry_price, trail, sl_lvl)
-                        else:
-                            stop = sl_lvl
-                        if high.iloc[i] >= stop:
-                            exit_price = max(stop, openp.iloc[i])
-                            reason = "trailing_stop"
+                            raw_partial = min(scale_target, openp.iloc[i])
+                        part_qty = abs(units) * float(
+                            self.exit_cfg.get("scale_out_fraction",
+                                              settings.EXEC_SCALE_OUT_FRACTION))
+                        if part_qty > 0.0:
+                            part_slip = slippage_model(part_qty, vol_1m)
+                            part_fill = raw_partial * (1.0 - side * part_slip)
+                            part_notional = part_qty * part_fill
+                            part_fee = part_notional * self.fee_rate
+                            if side == 1:
+                                cash += part_notional - part_fee
+                            else:
+                                cash -= part_notional + part_fee
+                            units -= side * part_qty
+                            partial_pnl_usd = (
+                                side * (part_fill - entry_price) * part_qty
+                                - part_fee)
+                            partial_exit_price = part_fill
+                            partial_qty = part_qty
+                            partial_taken = True
                     if exit_price is None and time_hit:
                         exit_price = px
                         reason = "time_stop"
@@ -339,18 +370,20 @@ class WalkForwardBacktest:
                     exit_price = px
                     reason = "end_of_window"
                 if exit_price is not None:
-                    slip = slippage_model(abs(units), vol_1m)
+                    remaining_abs = abs(units)
+                    slip = slippage_model(remaining_abs, vol_1m)
                     exit_px = exit_price * (1 - side * slip)
-                    qty = abs(units) * exit_px
+                    qty = remaining_abs * exit_px
                     exit_fee = qty * self.fee_rate
                     if side == 1:      # long: sell inventory
                         cash += qty - exit_fee
                     else:              # short: buy back
                         cash -= qty + exit_fee
-                    gross_pct = (exit_px - entry_price) / entry_price * side * 100.0
-                    risk_pct = abs(entry_price - initial_stop) / entry_price
-                    trade_pnl_usd = entry_notional * (gross_pct / 100.0) - (entry_fee + exit_fee)
+                    final_leg_pnl = (side * (exit_px - entry_price) * remaining_abs
+                                     - exit_fee)
+                    trade_pnl_usd = final_leg_pnl + partial_pnl_usd - entry_fee
                     net_pct = trade_pnl_usd / entry_notional * 100.0
+                    risk_pct = abs(entry_price - initial_stop) / entry_price
                     r_mult = (net_pct / 100.0) / risk_pct if risk_pct > 0 else 0.0
                     trades.append(Trade(
                         symbol=symbol, side=side,
@@ -363,9 +396,18 @@ class WalkForwardBacktest:
                         entry_features_json=entry_features_json,
                         entry_regime=entry_regime,
                         council_votes_json="[]",
-                        entry_idx=entry_idx, exit_idx=i))
+                        entry_idx=entry_idx, exit_idx=i,
+                        partial_taken=bool(partial_taken),
+                        partial_price=partial_exit_price,
+                        partial_qty=partial_qty if partial_taken else None,
+                        partial_pnl_usd=(partial_pnl_usd if partial_taken else 0.0)))
                     units = 0.0
                     side = 0
+                    scale_target = 0.0
+                    partial_taken = False
+                    partial_pnl_usd = 0.0
+                    partial_exit_price = None
+                    partial_qty = 0.0
                     exited_this_bar = True
 
             # ---------- new entry ----------
@@ -387,16 +429,23 @@ class WalkForwardBacktest:
                             v = fmat[sl_mult_col].iloc[i]
                             if np.isfinite(v) and v > 0:
                                 sl_mult = float(v)
-                        sl_dist = sl_mult * max(atr_i, entry_px * 0.001)
-                        init_stop = entry_px - sl_dist if new_side == 1 else entry_px + sl_dist
                         entry_atr = max(atr_i, entry_px * 0.001)
                         entry_sl_mult = sl_mult
+                        init_stop = calc_initial_stop(
+                            entry_px, new_side, entry_atr, sl_mult)
+                        if "trail_atr" in self.exit_cfg:
+                            scale_target = scale_out_target(
+                                entry_px, new_side, entry_atr, sl_mult)
+                        else:
+                            scale_target = 0.0
                     elif new_side == 1:
                         init_stop = entry_px - atr_mult * max(atr_i, entry_px * 0.003)
                         entry_sl_mult = atr_mult
+                        scale_target = 0.0
                     else:
                         init_stop = entry_px + atr_mult * max(atr_i, entry_px * 0.003)
                         entry_sl_mult = atr_mult
+                        scale_target = 0.0
                     risk_pct = abs(entry_px - init_stop) / entry_px
                     if risk_pct >= 0.003:  # require at least 0.3% initial risk
                         u = notional / entry_px
@@ -411,9 +460,13 @@ class WalkForwardBacktest:
                         entry_price = entry_px
                         entry_idx = i
                         initial_stop = init_stop
-                        entry_hh = high.iloc[i]
-                        entry_ll = low.iloc[i]
+                        entry_hh = entry_px
+                        entry_ll = entry_px
                         entry_notional = notional
+                        partial_taken = False
+                        partial_pnl_usd = 0.0
+                        partial_exit_price = None
+                        partial_qty = 0.0
                         # metadata for tracking DB
                         entry_signal_id = uuid.uuid4().hex
                         if "f_daily_regime" in fmat.columns:
@@ -532,7 +585,8 @@ class WalkForwardBacktest:
                 valid = fmat[core].notna().all(axis=1)
                 fmat = fmat[valid]
                 sig = sig.loc[fmat.index]
-                logret = pd.Series(np.log(fmat["close"]).diff(), index=fmat.index, dtype=float)
+                logret = pd.Series(np.log(fmat_full["close"]).diff(),
+                                   index=fmat_full.index, dtype=float)
                 # Phase 16 config-gated entry vetoes (fail-open without funding)
                 blocked_funding = set()
                 if (self.research_filter.get("enabled")
@@ -549,31 +603,48 @@ class WalkForwardBacktest:
             # aligned log-return grid for the correlation veto
             logret_df = pd.concat({s: p[2] for s, p in prepared.items()}, axis=1).sort_index()
 
-            # ---- pass 1: unconstrained candidate trades (entry/exit windows)
-            # Phase 16 vetoed entries are excluded before the portfolio pass so
-            # a blocked candidate cannot reserve a slot / trigger a correlation
-            # veto against a surviving trade.
-            candidates = {}
-            for sym, (fmat, sig, _, blocked_funding) in prepared.items():
-                trs = []
-                self._simulate_symbol(fmat, sig, sub_cap, sym, {}, trs,
-                                      skip_entries=blocked_funding)
-                candidates[sym] = trs
+            # ---- iterative constrained simulation: simulate with the current
+            # rejected-bar set, apply portfolio constraints (max concurrent +
+            # side-aware correlation veto), add any newly rejected bars, and
+            # repeat until no new rejection appears.  Skipping a rejected entry
+            # can reveal later signals, so a single constraint pass would leave
+            # those newly revealed entries unvetted.
+            rejected = {sym: set() for sym in prepared}
+            converged = False
+            trades_by_sym = {}
+            eq_by_sym = {}
+            for _pass in range(100):
+                trades_by_sym = {}
+                eq_by_sym = {}
+                for sym, (fmat, sig, _, blocked_funding) in prepared.items():
+                    eq = {}
+                    trs = []
+                    skip = set(blocked_funding) | set(rejected.get(sym, set()))
+                    self._simulate_symbol(fmat, sig, sub_cap, sym, eq, trs,
+                                          skip_entries=skip)
+                    trades_by_sym[sym] = trs
+                    eq_by_sym[sym] = eq
+                new_rejected = self._apply_portfolio_constraints(
+                    trades_by_sym, logret_df)
+                added = False
+                for sym, idxs in new_rejected.items():
+                    cur = rejected.setdefault(sym, set())
+                    diff = set(idxs) - cur
+                    if diff:
+                        cur.update(diff)
+                        added = True
+                if not added:
+                    converged = True
+                    break
+            if not converged:
+                raise RuntimeError("portfolio constraints failed to converge")
 
-            # ---- portfolio constraint pass (max concurrent + correlation veto)
-            rejected = self._apply_portfolio_constraints(candidates, logret_df)
-
-            # ---- pass 2: constrained simulation
             fold_trades = []
             sym_equity = []
-            for sym, (fmat, sig, _, blocked_funding) in prepared.items():
-                eq = {}
-                trs = []
-                skip = set(blocked_funding) | set(rejected.get(sym, set()))
-                self._simulate_symbol(fmat, sig, sub_cap, sym, eq, trs,
-                                      skip_entries=skip)
-                fold_trades.extend(trs)
-                sym_equity.append(pd.Series(eq).sort_index())
+            for sym in prepared:
+                fold_trades.extend(trades_by_sym.get(sym, []))
+                if eq_by_sym.get(sym):
+                    sym_equity.append(pd.Series(eq_by_sym[sym]).sort_index())
 
             if sym_equity:
                 sym_equity = [s for s in sym_equity if len(s) > 0]

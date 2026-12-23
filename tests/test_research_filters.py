@@ -316,3 +316,54 @@ def test_web_tick_applies_phase16_guard_without_side_effects(monkeypatch):
     m.engine.state["SOL"]["last_market_data_at"] = time.time()
     asyncio.run(m._run_tick())
     assert "SOL" in m.tracker.positions
+
+
+def test_web_tick_rejects_missing_or_invalid_daily_atr(monkeypatch):
+    import asyncio
+    import os
+    import tempfile
+    import time
+    import web.core.tracker as tr
+    from intelligence.research_context import ResearchContextCache
+
+    db_path = os.path.join(tempfile.mkdtemp(), "p16web_atr.db")
+    monkeypatch.setattr(tr, "DB_PATH", db_path)
+    import web.main as m
+
+    monkeypatch.setattr(m, "tracker", tr.PaperTracker(db_path=db_path))
+    monkeypatch.setattr(m.engine, "refresh", lambda: None)
+    monkeypatch.setattr(m, "TRADE_SIGNALS", [])
+    monkeypatch.setattr(m, "_FILTER_LOG", {})
+    monkeypatch.setattr(m, "_LAST_INTELLIGENCE", None)
+    monkeypatch.setattr(settings, "PHASE16_ENABLED", False)
+    monkeypatch.setattr(m, "_RESEARCH_CACHE", ResearchContextCache(
+        fetcher=lambda pairs, timeout=0: {}))
+    m.engine.state.clear()
+    m.engine.state["SOL"] = {
+        "regime": "BULL", "daily_close": 110.0, "daily_ema20": 100.0,
+        "daily_dist_atr": 2.0, "high_vol": False, "sl_atr_mult": 1.5,
+        "exec_rsi_long": 35, "exec_rsi_short": 65,
+        "close": 100.5, "current_price": 100.5,
+        "open": 100.0, "high": 101.0, "low": 99.0, "bar_close": 100.2,
+        "bar_open_time": 1_700_000_100, "bar_close_time": 1_700_000_400,
+        "rsi_5m": 30.0, "ema20_5m": 100.0, "ema_dist_pct": 0.5,
+        "signal": 1, "signal_reason": "BULL trigger",
+        "stale": False, "daily_stale": False,
+        "last_market_data_at": time.time(), "updated": time.time(),
+    }
+    st = m.engine.state["SOL"]
+
+    # Missing / invalid ATR: entry rejected without consuming the bar claim.
+    for bad in (None, 0.0, float("nan")):
+        if bad is None:
+            st.pop("daily_atr14", None)
+        else:
+            st["daily_atr14"] = bad
+        asyncio.run(m._run_tick())
+        assert "SOL" not in m.tracker.positions
+    # Valid fresh ATR: the same closed bar can now open.
+    st["daily_atr14"] = 5.0
+    asyncio.run(m._run_tick())
+    assert "SOL" in m.tracker.positions
+    pos = m.tracker.positions["SOL"]
+    assert pos["sl"] == pytest.approx(pos["entry"] - 1.5 * 5.0)

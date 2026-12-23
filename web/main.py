@@ -13,6 +13,7 @@ Run:  uvicorn web.main:app --host 0.0.0.0 --port 8000 --reload
 
 import asyncio
 import json
+import math
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -127,6 +128,12 @@ async def _run_tick():
                     or st.get("daily_stale")
                     or engine.is_market_data_stale(sym, now=fresh_now)):
                 continue
+            try:
+                daily_atr = float(st.get("daily_atr14"))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(daily_atr) or daily_atr <= 0:
+                continue
             if not tracker.claim_entry_bar(sym, side, bar_open_time):
                 continue
             # Phase 16 entry vetoes (no-op when PHASE16_ENABLED is False)
@@ -136,7 +143,6 @@ async def _run_tick():
                 blocked.append((sym, side, reason))
                 continue
             sl_mult = st.get("sl_atr_mult")
-            daily_atr = st.get("daily_atr14") or px * 0.03
             pos = tracker.open_position(sym, side, px, daily_atr,
                                         sl_mult=sl_mult,
                                         bar_open_time=bar_open_time)

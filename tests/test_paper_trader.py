@@ -237,6 +237,221 @@ def test_scan_5m_uses_closed_bars_and_exposes_current_price(sim_trader,
     assert t._last_market_data_at[sym] is not None
 
 
+def test_open_rejects_missing_or_invalid_daily_atr(sim_trader):
+    t = sim_trader
+    sym = "SOL/USDT"
+    t.scan = {sym: _scan_obj(current_price=100.0)}
+    t._sl_mult = {sym: 1.5}
+    for bad in (None, 0.0, -1.0, float("nan"), float("inf")):
+        t.daily_atr = {} if bad is None else {sym: bad}
+        t._open(sym, 1)
+        assert sym not in t.positions
+    assert any("Daily ATR missing/invalid" in line for line in t.alerts)
+    # Invalid SL multiplier is rejected too.
+    t.daily_atr = {sym: 2.0}
+    t._sl_mult = {sym: 0.0}
+    t._open(sym, 1)
+    assert sym not in t.positions
+    assert any("invalid SL multiplier" in line for line in t.alerts)
+
+
+def test_manage_position_partial_trailing_runner_and_next_tick_stop(sim_trader):
+    t = sim_trader
+    sym = "SOL/USDT"
+    t.regimes = {sym: pt.BULL}
+    t._daily_stale = {sym: False}
+    t.daily_atr = {sym: 2.0}
+    t._sl_mult = {sym: 1.5}
+    _make_fresh(t, sym, current_price=100.0)
+    t._open(sym, 1)
+    pos = t.positions[sym]
+    assert pos["status"] == "open"
+    entry = pos["entry"]
+    qty = pos["qty"]
+    atr = 2.0
+    target = entry + 1.5 * atr
+    assert pos["sl"] == pytest.approx(entry - 1.5 * atr)
+    assert pos["target"] == pytest.approx(target)
+    assert pos["extreme"] == pytest.approx(entry)
+
+    # First target touched: bank 50%, SL to breakeven (trail not yet active).
+    _make_fresh(t, sym, current_price=target + 0.5)
+    t._manage_position(sym)
+    pos = t.positions[sym]
+    assert pos["partial_taken"] is True
+    assert pos["status"] == "partial"
+    assert pos["remaining_qty"] == pytest.approx(qty / 2.0)
+    assert pos["sl"] == pytest.approx(entry)
+    exit_fill = (target + 0.5) * (1 - settings.PAPER_SLIPPAGE_RATE)
+    part_qty = qty / 2.0
+    partial_pnl = ((exit_fill - entry) * part_qty
+                   - entry * part_qty * settings.FEE_RATE
+                   - exit_fill * part_qty * settings.FEE_RATE)
+    assert t._realized == pytest.approx(partial_pnl)
+
+    # 2x ATR favorable excursion activates the 2x ATR trailing stop.
+    high = entry + 5.0
+    _make_fresh(t, sym, current_price=high)
+    t._manage_position(sym)
+    pos = t.positions[sym]
+    assert pos["extreme"] == pytest.approx(high)
+    assert pos["sl"] == pytest.approx(entry + 1.0)
+
+    # Next fresh tick under the trail stops the runner out at that stop.
+    stop_tick = entry + 0.5
+    _make_fresh(t, sym, current_price=stop_tick)
+    t._manage_position(sym)
+    assert sym not in t.positions
+    stop_fill = stop_tick * (1 - settings.PAPER_SLIPPAGE_RATE)
+    final_pnl = ((stop_fill - entry) * part_qty
+                 - entry * part_qty * settings.FEE_RATE
+                 - stop_fill * part_qty * settings.FEE_RATE)
+    assert t._realized == pytest.approx(partial_pnl + final_pnl)
+
+
+def test_tick_uses_unified_position_manager(sim_trader, monkeypatch):
+    t = sim_trader
+    sym = "SOL/USDT"
+    t.regimes = {sym: pt.BULL}
+    t._daily_stale = {sym: False}
+    t.daily_atr = {sym: 2.0}
+    t._sl_mult = {sym: 1.5}
+    _make_fresh(t, sym, current_price=100.0)
+    t._open(sym, 1)
+    target = t.positions[sym]["target"]
+    t._last_daily_refresh = time.time()
+    monkeypatch.setattr(t, "_refresh_research_context", lambda: None)
+
+    def fake_scan(s):
+        _make_fresh(t, s, current_price=target + 0.5)
+
+    monkeypatch.setattr(t, "scan_5m", fake_scan)
+    t.tick()
+    assert sym in t.positions
+    assert t.positions[sym]["status"] == "partial"
+
+
+def test_flip_cooldown_blocks_reentry(sim_trader):
+    t = sim_trader
+    sym = "SOL/USDT"
+    t.regimes = {sym: pt.BULL}
+    t._daily_stale = {sym: False}
+    t.daily_atr = {sym: 2.0}
+    t._sl_mult = {sym: 1.5}
+    _make_fresh(t, sym, current_price=100.0)
+    t._open(sym, 1)
+    assert sym in t.positions
+
+    # Daily regime flips against the long: close and set the 1h cooldown.
+    t.regimes[sym] = pt.BEAR
+    _make_fresh(t, sym, current_price=101.0)
+    t._manage_position(sym)
+    assert sym not in t.positions
+    assert sym in t._flip_cooldown
+
+    t._open(sym, 1)
+    assert sym not in t.positions
+    assert any("regime-flip cooldown active" in line for line in t.alerts)
+
+    t._flip_cooldown[sym] = time.time() - settings.REGIME_FLIP_COOLDOWN - 1.0
+    _make_fresh(t, sym, current_price=100.0)
+    t._open(sym, 1)
+    assert sym in t.positions
+
+
+def test_open_enforces_max_concurrent_positions(sim_trader, monkeypatch):
+    t = sim_trader
+    sym = "SOL/USDT"
+    monkeypatch.setattr(settings, "MAX_CONCURRENT_POSITIONS", 1)
+    t.positions = {"XRP/USDT": {"side": 1}}
+    t.scan = {sym: _scan_obj(current_price=100.0)}
+    t.daily_atr = {sym: 2.0}
+    t._sl_mult = {sym: 1.5}
+    t._open(sym, 1)
+    assert sym not in t.positions
+    assert any("max concurrent positions" in line for line in t.alerts)
+
+
+def _ret_series(values):
+    idx = pd.date_range("2026-01-01", periods=len(values), freq="5min",
+                        tz="UTC")
+    return pd.Series(values, index=idx, dtype=float)
+
+
+def test_open_correlation_veto_is_side_aware_and_fails_closed(sim_trader):
+    t = sim_trader
+    sym = "SOL/USDT"
+    base = _ret_series([0.01, -0.01] * 10)
+    t.positions = {"XRP/USDT": {"side": 1}}
+    t.scan = {sym: _scan_obj(current_price=100.0)}
+    t.daily_atr = {sym: 2.0}
+    t._sl_mult = {sym: 1.5}
+    t._fetch_log_returns = lambda s, window=None: base.copy()
+    # Same-direction correlated exposure -> veto.
+    t._open(sym, 1)
+    assert sym not in t.positions
+    assert any("correlation veto" in line for line in t.alerts)
+
+    # Opposite-side correlated exposure is a partial hedge -> allowed.
+    t._open(sym, -1)
+    assert sym in t.positions
+
+    # Fetch failure fails CLOSED: entry blocked, not silently allowed.
+    t.positions = {"XRP/USDT": {"side": 1}}
+    t.positions.pop(sym, None)
+    t.scan = {sym: _scan_obj(current_price=100.0)}
+    t.daily_atr = {sym: 2.0}
+    t._sl_mult = {sym: 1.5}
+
+    def boom(s, window=None):
+        raise RuntimeError("network down")
+
+    t._fetch_log_returns = boom
+    t._open(sym, 1)
+    assert sym not in t.positions
+    assert any("correlation veto check failed" in line for line in t.alerts)
+
+
+def test_live_sl_sync_logs_cancel_failure_and_retries(sim_trader):
+    t = sim_trader
+    sym = "SOL/USDT"
+    t.live = True
+    t.order_symbol = {sym: "SOL/USDT:USDT"}
+
+    class FakeExchange:
+        def __init__(self):
+            self.cancel_fail = True
+            self.calls = []
+
+        def cancel_order(self, order_id, symbol):
+            self.calls.append(("cancel", order_id, symbol))
+            if self.cancel_fail:
+                raise RuntimeError("cancel rejected")
+
+        def create_order(self, symbol, typ, side, qty, price=None, params=None):
+            self.calls.append((typ, side, qty, params))
+            return {"id": "new-sl"}
+
+    ex = FakeExchange()
+    t.ex = ex
+    pos = {"side": 1, "remaining_qty": 0.25, "sl": 101.0,
+           "sl_order_id": "old-sl", "sl_order_price": 100.0}
+    assert t._sync_sl_order(sym, pos, force=True) is False
+    assert pos["sl_order_id"] == "old-sl"
+    assert pos["sl_order_price"] == 100.0
+    assert any("SL cancel failed" in line for line in t.alerts)
+    assert not any(c[0] == "STOP_MARKET" for c in ex.calls)
+
+    ex.cancel_fail = False
+    assert t._sync_sl_order(sym, pos, force=True) is True
+    assert pos["sl_order_id"] == "new-sl"
+    assert pos["sl_order_price"] == pytest.approx(101.0)
+    stop_calls = [c for c in ex.calls if c[0] == "STOP_MARKET"]
+    assert stop_calls and stop_calls[-1][1] == "sell"
+    assert stop_calls[-1][2] == pytest.approx(0.25)
+    assert stop_calls[-1][3] == {"stopPrice": 101.0, "reduceOnly": True}
+
+
 def test_scan_5m_rejects_stale_closed_bars(sim_trader, monkeypatch):
     t = sim_trader
     sym = "SOL/USDT"
